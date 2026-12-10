@@ -1,0 +1,48 @@
+[package]
+name = "lattice_lake"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "worker"
+path = "src/bin/worker.rs"
+
+[[bin]]
+name = "reconciler"
+path = "src/bin/reconciler.rs"
+
+[[bin]]
+name = "load_gen"
+path = "src/bin/load_gen.rs"
+
+[[bin]]
+name = "query_engine"
+path = "src/bin/query_engine.rs"
+
+[[bin]]
+name = "compactor"
+path = "src/bin/compactor.rs"
+
+[[bin]]
+name = "test_embedder"
+path = "src/bin/test_embedder.rs"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1", features = ["full"] }
+rdkafka = "0.36"
+object_store = "0.11"
+bytes = "1.0"
+chrono = "0.4"
+sysinfo = "0.30"
+datafusion = "42.0"
+arrow = "53.0"
+
+# --- Machine Learning (Candle) ---
+candle-core = "0.8.3"
+candle-nn = "0.8.3"
+candle-transformers = "0.8.3"
+hf-hub = "0.4.1" 
+tokenizers = "0.15.2"
+anyhow = "1.0"
