@@ -3,22 +3,9 @@ use std::fs;
 use std::path::Path;
 use std::time::Instant;
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub enum PhysicalValue {
-    Int64(i64),
-    Float64(f64),
-    String(String),
-    Boolean(bool),
-    Null,
-}
-
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct ShreddedColumn {
-    pub sid: i32,
-    pub values: Vec<PhysicalValue>,
-    pub definition_levels: Vec<u8>,
-    pub repetition_levels: Vec<u8>,
-}
+use lattice_lake::storage::{
+    columns_to_record_batch, infer_unified_schema, write_parquet, PhysicalValue, ShreddedColumn,
+};
 
 fn extract_timestamp(path: &Path) -> u128 {
     path.file_stem()
@@ -30,28 +17,32 @@ fn extract_timestamp(path: &Path) -> u128 {
 
 #[tokio::main]
 async fn main() {
-    println!("🧹 Booting LatticeLake LSM Compactor...");
+    println!("🧹 Booting LatticeLake LSM Compactor (Parquet Engine)...");
     let storage_path = std::env::current_dir().unwrap().join("lakehouse_storage");
 
     let mut lls_files = vec![];
+    let mut input_bytes = 0u64;
     if let Ok(entries) = fs::read_dir(&storage_path) {
         for entry in entries.flatten() {
             let file_name = entry.file_name().into_string().unwrap();
-            if file_name.ends_with(".lls") && !file_name.starts_with("compacted_") {
+            if file_name.ends_with(".lls") {
+                input_bytes += entry.metadata().map(|m| m.len()).unwrap_or(0);
                 lls_files.push(entry.path());
             }
         }
     }
 
     if lls_files.is_empty() {
-        println!("✅ No uncompacted files found. Lake is clean.");
+        println!("✅ No uncompacted .lls files found. Lake is clean.");
         return;
     }
 
-    // Sort by embedded numeric timestamp so segment_* and backfill_* replay in true chronological order
     lls_files.sort_by_key(|p| extract_timestamp(p));
-
-    println!("📦 Found {} micro-batch/backfill files to compact.", lls_files.len());
+    println!(
+        "📦 Found {} .lls file(s) ({:.2} KB) to compact into Apache Parquet.",
+        lls_files.len(),
+        input_bytes as f64 / 1024.0
+    );
     let start_time = Instant::now();
 
     let mut deduplicated_rows: HashMap<i64, HashMap<String, PhysicalValue>> = HashMap::new();
@@ -74,11 +65,12 @@ async fn main() {
 
             for i in 0..row_count {
                 if let PhysicalValue::Int64(pk) = &id_col.values[i] {
-                    // Merge columns into the existing primary-key row so backfill segments don't wipe other columns
                     let row_entry = deduplicated_rows.entry(*pk).or_default();
                     for (col_name, col_data) in &columns {
                         if let Some(val) = col_data.values.get(i) {
-                            if !matches!(val, PhysicalValue::Null) || !row_entry.contains_key(col_name) {
+                            if !matches!(val, PhysicalValue::Null)
+                                || !row_entry.contains_key(col_name)
+                            {
                                 row_entry.insert(col_name.clone(), val.clone());
                             }
                         }
@@ -96,7 +88,6 @@ async fn main() {
         duplicates_removed
     );
 
-    // Re-shred deduplicated rows into a single compacted_*.lls segment
     let mut compacted_columns: HashMap<String, ShreddedColumn> = HashMap::new();
     for col_name in &all_columns {
         compacted_columns.insert(
@@ -131,19 +122,33 @@ async fn main() {
         }
     }
 
+    // Dynamically infer Arrow schema and flush Snappy-compressed Parquet
+    let schema = infer_unified_schema(&[compacted_columns.clone()]);
+    let batch = columns_to_record_batch(&compacted_columns, &schema)
+        .expect("Failed to build Arrow RecordBatch");
+
     let ts = chrono::Utc::now().timestamp_millis();
-    let compacted_name = format!("compacted_{}.lls", ts);
-    let compacted_path = storage_path.join(&compacted_name);
-    fs::write(&compacted_path, serde_json::to_string(&compacted_columns).unwrap()).unwrap();
+    let parquet_name = format!("compacted_{}.parquet", ts);
+    let parquet_path = storage_path.join(&parquet_name);
+    write_parquet(&parquet_path, &batch).expect("Failed to write Parquet file");
+
+    let output_bytes = fs::metadata(&parquet_path).map(|m| m.len()).unwrap_or(0);
+    let ratio = if output_bytes > 0 {
+        input_bytes as f64 / output_bytes as f64
+    } else {
+        0.0
+    };
 
     for file_path in &lls_files {
         fs::remove_file(file_path).unwrap();
     }
 
     println!(
-        "✅ Compaction finished in {} ms. Wrote {} and deleted {} micro-batches.",
+        "✅ Compaction finished in {} ms. Wrote {} ({:.2} KB, {:.1}x compression) and deleted {} .lls file(s).",
         start_time.elapsed().as_millis(),
-        compacted_name,
+        parquet_name,
+        output_bytes as f64 / 1024.0,
+        ratio,
         lls_files.len()
     );
 }
