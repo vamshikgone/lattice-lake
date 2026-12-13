@@ -61,12 +61,14 @@ async fn main() -> datafusion::error::Result<()> {
                 }
                 arrow_columns.push(Arc::new(id_builder.finish()));
 
-                // Construct Name column
+                // Construct Name column (null-pad for column-only backfill_*.lls segments)
                 let mut name_builder = arrow::array::StringBuilder::new();
                 if let Some(col) = columns.get("name") {
                     for val in &col.values {
                         match val { PhysicalValue::String(s) => name_builder.append_value(s), _ => name_builder.append_null() }
                     }
+                } else if let Some(col) = columns.get("id") {
+                    for _ in 0..col.values.len() { name_builder.append_null(); }
                 }
                 arrow_columns.push(Arc::new(name_builder.finish()));
 
@@ -101,6 +103,9 @@ async fn main() -> datafusion::error::Result<()> {
 
     println!("\n📊 Query 2: Finding the Chaos Mutation (Schema Evolution Check)");
     ctx.sql("SELECT id, name, mutation_10000 FROM lattice_lake WHERE mutation_10000 = true").await?.show().await?;
+
+    println!("\n📊 Query 3: Self-Healed / Backfilled IDs Sample (Non-Null Int64 IDs)");
+    ctx.sql("SELECT COUNT(id) as valid_ids, MIN(id) as min_id, MAX(id) as max_id FROM lattice_lake").await?.show().await?;
 
     Ok(())
 }
