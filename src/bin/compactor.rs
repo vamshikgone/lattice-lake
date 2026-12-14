@@ -1,57 +1,110 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::time::Instant;
 
+use lattice_lake::catalog::{Catalog, KeySpec, SegmentEntry, SegmentKind};
 use lattice_lake::storage::{
     columns_to_record_batch, infer_unified_schema, write_parquet, PhysicalValue, ShreddedColumn,
 };
 
-fn extract_timestamp(path: &Path) -> u128 {
-    path.file_stem()
+fn extract_timestamp(file_name: &str) -> u128 {
+    Path::new(file_name)
+        .file_stem()
         .and_then(|s| s.to_str())
         .and_then(|s| s.rsplit('_').next())
         .and_then(|num| num.parse::<u128>().ok())
         .unwrap_or(0)
 }
 
+fn canonical_key_part(val: &PhysicalValue) -> Option<String> {
+    match val {
+        PhysicalValue::Int64(n) => Some(format!("i:{:020}", n)),
+        PhysicalValue::Float64(f) => Some(format!("f:{}", f.to_bits())),
+        PhysicalValue::String(s) => Some(format!("s:{}", s)),
+        PhysicalValue::Boolean(b) => Some(format!("b:{}", b)),
+        PhysicalValue::Null => None,
+    }
+}
+
+fn extract_row_key(
+    key_spec: &KeySpec,
+    columns: &HashMap<String, ShreddedColumn>,
+    row_idx: usize,
+) -> Option<String> {
+    match key_spec {
+        KeySpec::Single(col) => columns
+            .get(col)
+            .and_then(|c| c.values.get(row_idx))
+            .and_then(canonical_key_part),
+        KeySpec::Composite(cols) => {
+            let mut parts = Vec::with_capacity(cols.len());
+            for col in cols {
+                let part = columns
+                    .get(col)
+                    .and_then(|c| c.values.get(row_idx))
+                    .and_then(canonical_key_part)?;
+                parts.push(part);
+            }
+            Some(parts.join("|"))
+        }
+        KeySpec::AppendOnly => None,
+    }
+}
+
 #[tokio::main]
 async fn main() {
-    println!("🧹 Booting LatticeLake LSM Compactor (Parquet Engine)...");
+    println!("🧹 Booting LatticeLake LSM Compactor (Catalog-Fenced Parquet Engine)...");
     let storage_path = std::env::current_dir().unwrap().join("lakehouse_storage");
+    let catalog = Catalog::open(&storage_path, KeySpec::Single("id".to_string()))
+        .expect("Failed to open catalog");
 
-    let mut lls_files = vec![];
-    let mut input_bytes = 0u64;
-    if let Ok(entries) = fs::read_dir(&storage_path) {
-        for entry in entries.flatten() {
-            let file_name = entry.file_name().into_string().unwrap();
-            if file_name.ends_with(".lls") {
-                input_bytes += entry.metadata().map(|m| m.len()).unwrap_or(0);
-                lls_files.push(entry.path());
-            }
-        }
-    }
+    // Phase 1: Snapshot exact uncompacted segments at current epoch
+    let snapshot = catalog.load_latest().expect("Failed to load latest manifest");
+    let mut target_segments: Vec<SegmentEntry> = snapshot
+        .active_segments
+        .iter()
+        .filter(|s| matches!(s.kind, SegmentKind::HotLls | SegmentKind::BackfillLls))
+        .cloned()
+        .collect();
 
-    if lls_files.is_empty() {
-        println!("✅ No uncompacted .lls files found. Lake is clean.");
+    if target_segments.is_empty() {
+        println!(
+            "✅ Epoch {}: No uncompacted .lls segments registered in catalog.",
+            snapshot.epoch
+        );
         return;
     }
 
-    lls_files.sort_by_key(|p| extract_timestamp(p));
+    target_segments.sort_by_key(|s| extract_timestamp(&s.segment_id));
+
+    let mut input_bytes = 0u64;
+    for seg in &target_segments {
+        let p = storage_path.join(&seg.segment_id);
+        input_bytes += fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+    }
+
     println!(
-        "📦 Found {} .lls file(s) ({:.2} KB) to compact into Apache Parquet.",
-        lls_files.len(),
-        input_bytes as f64 / 1024.0
+        "📦 [Epoch {}] Snapshotted {} segment(s) ({:.2} KB) | KeySpec: {:?}",
+        snapshot.epoch,
+        target_segments.len(),
+        input_bytes as f64 / 1024.0,
+        snapshot.key_spec
     );
     let start_time = Instant::now();
 
-    let mut deduplicated_rows: HashMap<i64, HashMap<String, PhysicalValue>> = HashMap::new();
+    // Phase 2: Merge / deduplicate in memory according to KeySpec
     let mut column_sids: HashMap<String, i32> = HashMap::new();
     let mut all_columns: HashSet<String> = HashSet::new();
     let mut total_raw_rows = 0usize;
 
-    for file_path in &lls_files {
-        let data = fs::read_to_string(file_path).unwrap();
+    let mut dedup_rows: BTreeMap<String, HashMap<String, PhysicalValue>> = BTreeMap::new();
+    let mut append_rows: Vec<HashMap<String, PhysicalValue>> = Vec::new();
+
+    for seg in &target_segments {
+        let file_path = storage_path.join(&seg.segment_id);
+        let data = fs::read_to_string(&file_path)
+            .unwrap_or_else(|e| panic!("Missing catalog segment {}: {}", seg.segment_id, e));
         let columns: HashMap<String, ShreddedColumn> = serde_json::from_str(&data).unwrap();
 
         for (col_name, col_data) in &columns {
@@ -59,20 +112,24 @@ async fn main() {
             column_sids.entry(col_name.clone()).or_insert(col_data.sid);
         }
 
-        if let Some(id_col) = columns.get("id") {
-            let row_count = id_col.values.len();
-            total_raw_rows += row_count;
+        let row_count = columns.values().map(|c| c.values.len()).max().unwrap_or(0);
+        total_raw_rows += row_count;
 
-            for i in 0..row_count {
-                if let PhysicalValue::Int64(pk) = &id_col.values[i] {
-                    let row_entry = deduplicated_rows.entry(*pk).or_default();
-                    for (col_name, col_data) in &columns {
-                        if let Some(val) = col_data.values.get(i) {
-                            if !matches!(val, PhysicalValue::Null)
-                                || !row_entry.contains_key(col_name)
-                            {
-                                row_entry.insert(col_name.clone(), val.clone());
-                            }
+        for i in 0..row_count {
+            if snapshot.key_spec == KeySpec::AppendOnly {
+                let mut row = HashMap::new();
+                for (col_name, col_data) in &columns {
+                    if let Some(val) = col_data.values.get(i) {
+                        row.insert(col_name.clone(), val.clone());
+                    }
+                }
+                append_rows.push(row);
+            } else if let Some(pk) = extract_row_key(&snapshot.key_spec, &columns, i) {
+                let row_entry = dedup_rows.entry(pk).or_default();
+                for (col_name, col_data) in &columns {
+                    if let Some(val) = col_data.values.get(i) {
+                        if !matches!(val, PhysicalValue::Null) || !row_entry.contains_key(col_name) {
+                            row_entry.insert(col_name.clone(), val.clone());
                         }
                     }
                 }
@@ -80,12 +137,18 @@ async fn main() {
         }
     }
 
-    let duplicates_removed = total_raw_rows.saturating_sub(deduplicated_rows.len());
+    let final_rows: Vec<HashMap<String, PhysicalValue>> = if snapshot.key_spec == KeySpec::AppendOnly
+    {
+        append_rows
+    } else {
+        dedup_rows.into_values().collect()
+    };
+
+    let unique_count = final_rows.len();
+    let removed = total_raw_rows.saturating_sub(unique_count);
     println!(
-        "⚙️ Compaction Math Complete. Raw Rows: {} | Unique Rows: {} | Duplicates/Nulls Removed: {}",
-        total_raw_rows,
-        deduplicated_rows.len(),
-        duplicates_removed
+        "⚙️ Compaction Math Complete. Raw Rows: {} | Output Rows: {} | Duplicates/Nulls Removed: {}",
+        total_raw_rows, unique_count, removed
     );
 
     let mut compacted_columns: HashMap<String, ShreddedColumn> = HashMap::new();
@@ -94,18 +157,14 @@ async fn main() {
             col_name.clone(),
             ShreddedColumn {
                 sid: *column_sids.get(col_name).unwrap_or(&-1),
-                values: Vec::with_capacity(deduplicated_rows.len()),
-                definition_levels: Vec::with_capacity(deduplicated_rows.len()),
-                repetition_levels: Vec::with_capacity(deduplicated_rows.len()),
+                values: Vec::with_capacity(unique_count),
+                definition_levels: Vec::with_capacity(unique_count),
+                repetition_levels: Vec::with_capacity(unique_count),
             },
         );
     }
 
-    let mut sorted_pks: Vec<i64> = deduplicated_rows.keys().copied().collect();
-    sorted_pks.sort_unstable();
-
-    for pk in sorted_pks {
-        let row = &deduplicated_rows[&pk];
+    for row in &final_rows {
         for (col_name, col_vec) in compacted_columns.iter_mut() {
             match row.get(col_name) {
                 Some(val) if !matches!(val, PhysicalValue::Null) => {
@@ -122,7 +181,6 @@ async fn main() {
         }
     }
 
-    // Dynamically infer Arrow schema and flush Snappy-compressed Parquet
     let schema = infer_unified_schema(&[compacted_columns.clone()]);
     let batch = columns_to_record_batch(&compacted_columns, &schema)
         .expect("Failed to build Arrow RecordBatch");
@@ -139,16 +197,36 @@ async fn main() {
         0.0
     };
 
-    for file_path in &lls_files {
-        fs::remove_file(file_path).unwrap();
-    }
+    // Phase 3: Atomic CAS swap in Catalog (preserves any segments appended mid-compaction)
+    let consumed_ids: Vec<String> = target_segments
+        .iter()
+        .map(|s| s.segment_id.clone())
+        .collect();
+
+    let new_snap = catalog
+        .commit_with_retry(16, |s| {
+            let entry = SegmentEntry {
+                segment_id: parquet_name.clone(),
+                kind: SegmentKind::Parquet,
+                row_count: unique_count,
+                min_epoch_rules: s.epoch,
+                kafka_partition: None,
+                kafka_offset_end: None,
+                created_at_ms: ts,
+            };
+            s.swap_compacted(&consumed_ids, entry);
+            Ok(())
+        })
+        .expect("Failed to commit compaction manifest");
 
     println!(
-        "✅ Compaction finished in {} ms. Wrote {} ({:.2} KB, {:.1}x compression) and deleted {} .lls file(s).",
+        "✅ Epoch {} -> {} committed in {} ms. Wrote {} ({:.2} KB, {:.1}x compression). Retired {} segment(s) (preserved on disk for time-travel).",
+        snapshot.epoch,
+        new_snap.epoch,
         start_time.elapsed().as_millis(),
         parquet_name,
         output_bytes as f64 / 1024.0,
         ratio,
-        lls_files.len()
+        consumed_ids.len()
     );
 }
