@@ -8,12 +8,12 @@ use object_store::ObjectStore;
 use rdkafka::config::ClientConfig;
 use rdkafka::consumer::{CommitMode, Consumer, StreamConsumer};
 use rdkafka::producer::{FutureProducer, FutureRecord};
-use rdkafka::Message;
+use rdkafka::{Message, Offset, TopicPartitionList};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
-use tokio::time::Instant as TokioInstant;
+use std::time::{Duration, Instant};
+use tokio::time::{Instant as TokioInstant, MissedTickBehavior};
 
 #[derive(Debug)]
 pub struct WorkerMetrics {
@@ -116,7 +116,6 @@ impl MicroBatchBuffer {
                                 PhysicalValue::Null
                             }
                         } else if path == "id" {
-                            // Semantic drift on 'id' with no promoted rule yet -> Quarantine for Reconciler
                             metrics.total_quarantined += 1;
                             self.quarantine_log.push(json!({
                                 "path": path,
@@ -177,6 +176,147 @@ impl MicroBatchBuffer {
             }
         }
     }
+
+    pub fn clear(&mut self) {
+        self.columns.clear();
+        self.quarantine_log.clear();
+        self.current_record_index = 0;
+        self.next_local_sid = -1;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn flush_batch(
+    buffer: &mut MicroBatchBuffer,
+    metrics: &mut WorkerMetrics,
+    pending_offsets: &mut HashMap<i32, i64>,
+    batch_rule_epoch: u64,
+    last_ts: &mut i64,
+    s3_mock: &Arc<LocalFileSystem>,
+    catalog: &Catalog,
+    consumer: &StreamConsumer,
+    producer: &FutureProducer,
+    reason: &str,
+) {
+    if buffer.current_record_index == 0 {
+        return;
+    }
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let timestamp = if now_ms <= *last_ts { *last_ts + 1 } else { now_ms };
+    *last_ts = timestamp;
+
+    let lls_name = format!("segment_{}.lls", timestamp);
+    let llq_name = format!("segment_{}.llq", timestamp);
+    let has_quarantine = !buffer.quarantine_log.is_empty();
+    let row_count = metrics.total_events_shredded;
+    let quarantine_count = buffer.quarantine_log.len();
+    let (partition, offset_end) = pending_offsets
+        .iter()
+        .next()
+        .map(|(&p, &o)| (Some(p), Some(o)))
+        .unwrap_or((None, None));
+
+    let commit_start = Instant::now();
+
+    // 1. Write main shredded segment to storage
+    let shredded_json = serde_json::to_string(&buffer.columns).unwrap();
+    s3_mock
+        .put(
+            &Path::from(lls_name.as_str()),
+            Bytes::from(shredded_json).into(),
+        )
+        .await
+        .unwrap();
+
+    // 2. Write quarantine segment if any records drifted
+    let mut quarantine_indicator = "";
+    if has_quarantine {
+        let llq_json = serde_json::to_string_pretty(&buffer.quarantine_log).unwrap();
+        s3_mock
+            .put(&Path::from(llq_name.as_str()), Bytes::from(llq_json).into())
+            .await
+            .unwrap();
+        quarantine_indicator = " | 🚨 Registered & Published .llq";
+    }
+
+    // 3. Atomic Catalog CAS commit BEFORE advancing Kafka offsets
+    let committed_snap = catalog
+        .commit_with_retry(16, |s| {
+            s.register_segment(SegmentEntry {
+                segment_id: lls_name.clone(),
+                kind: SegmentKind::HotLls,
+                row_count,
+                min_epoch_rules: batch_rule_epoch,
+                kafka_partition: partition,
+                kafka_offset_end: offset_end,
+                created_at_ms: timestamp,
+            });
+            if has_quarantine {
+                s.register_segment(SegmentEntry {
+                    segment_id: llq_name.clone(),
+                    kind: SegmentKind::Quarantine,
+                    row_count: quarantine_count,
+                    min_epoch_rules: batch_rule_epoch,
+                    kafka_partition: partition,
+                    kafka_offset_end: offset_end,
+                    created_at_ms: timestamp,
+                });
+            }
+            Ok(())
+        })
+        .expect("Failed to commit worker batch to catalog");
+
+    // 4. Commit Kafka offsets ONLY after durable catalog visibility
+    if !pending_offsets.is_empty() {
+        let mut tpl = TopicPartitionList::new();
+        for (&part, &off) in pending_offsets.iter() {
+            tpl.add_partition_offset("json_stream_1", part, Offset::Offset(off + 1))
+                .expect("Failed to build TopicPartitionList");
+        }
+        consumer
+            .commit(&tpl, CommitMode::Sync)
+            .expect("Failed to commit Kafka offsets");
+    }
+
+    // 5. Notify Reconciler
+    if has_quarantine {
+        let _ = producer
+            .send(
+                FutureRecord::to("llq_quarantine")
+                    .payload(&llq_name)
+                    .key("quarantine"),
+                Duration::from_secs(0),
+            )
+            .await;
+    }
+    let _ = producer
+        .send(
+            FutureRecord::to("lls_commits")
+                .payload(&lls_name)
+                .key("commit"),
+            Duration::from_secs(0),
+        )
+        .await;
+
+    metrics.total_commit_time_us += commit_start.elapsed().as_micros();
+
+    println!(
+        "📊 [Epoch {} | rules@{} | flush={}] BATCH: {} rows ({} coerced, {} quarantined) | {} µs shred | 💾 {}{}",
+        committed_snap.epoch,
+        batch_rule_epoch,
+        reason,
+        metrics.total_events_shredded,
+        metrics.total_coerced,
+        metrics.total_quarantined,
+        metrics.total_shred_time_us,
+        lls_name,
+        quarantine_indicator
+    );
+
+    buffer.clear();
+    metrics.reset_batch();
+    pending_offsets.clear();
 }
 
 #[tokio::main]
@@ -204,7 +344,7 @@ async fn main() {
 
     let boot_snap = catalog.load_latest().expect("Failed to load manifest");
     println!(
-        "🚀 Worker (pid {}) Booted at Epoch {}: Catalog-Fenced Pressure Valve Active...",
+        "🚀 Worker (pid {}) Booted at Epoch {}: Catalog-Fenced Pressure Valve Active (Idle-Flush + SIGINT Drain)...",
         pid, boot_snap.epoch
     );
 
@@ -214,151 +354,106 @@ async fn main() {
     let mut current_global_schema: HashMap<String, i32> = boot_snap.schema;
     let mut batch_rule_epoch: u64 = boot_snap.epoch;
     let mut last_ts: i64 = 0;
+    let mut pending_offsets: HashMap<i32, i64> = HashMap::new();
 
     let mut batch_timer = TokioInstant::now();
+    let mut flush_ticker = tokio::time::interval(Duration::from_millis(100));
+    flush_ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
     loop {
-        if let Ok(m) = consumer.recv().await {
-            if let Some(payload) = m.payload() {
-                if let Ok(parsed_value) = serde_json::from_slice::<Value>(payload) {
-                    // Hot-reload latest fenced schema & active rules from Catalog per batch
-                    if buffer.current_record_index == 0 {
-                        if let Ok(snap) = catalog.load_latest() {
-                            batch_rule_epoch = snap.epoch;
-                            current_rules = snap.active_rules();
-                            current_global_schema = snap.schema;
-                        }
-                    }
-
-                    let shred_start = Instant::now();
-                    buffer.shred(
-                        String::new(),
-                        &parsed_value,
-                        0,
-                        0,
-                        &mut metrics,
-                        &current_global_schema,
-                        &current_rules,
-                    );
-                    buffer.finalize_record();
-                    metrics.total_shred_time_us += shred_start.elapsed().as_micros();
-                    metrics.total_events_shredded += 1;
-
-                    let elapsed_ms = batch_timer.elapsed().as_millis();
-                    if buffer.current_record_index >= 1000 || elapsed_ms >= 100 {
-                        let now_ms = chrono::Utc::now().timestamp_millis();
-                        let timestamp = if now_ms <= last_ts { last_ts + 1 } else { now_ms };
-                        last_ts = timestamp;
-
-                        let lls_name = format!("segment_{}.lls", timestamp);
-                        let llq_name = format!("segment_{}.llq", timestamp);
-                        let has_quarantine = !buffer.quarantine_log.is_empty();
-                        let row_count = metrics.total_events_shredded;
-                        let quarantine_count = buffer.quarantine_log.len();
-                        let partition = m.partition();
-                        let offset_end = m.offset();
-
-                        let commit_start = Instant::now();
-
-                        // 1. Write main shredded segment to storage
-                        let shredded_json = serde_json::to_string(&buffer.columns).unwrap();
-                        s3_mock
-                            .put(
-                                &Path::from(lls_name.as_str()),
-                                Bytes::from(shredded_json).into(),
-                            )
-                            .await
-                            .unwrap();
-
-                        // 2. Write quarantine segment if any records drifted
-                        let mut quarantine_indicator = "";
-                        if has_quarantine {
-                            let llq_json =
-                                serde_json::to_string_pretty(&buffer.quarantine_log).unwrap();
-                            s3_mock
-                                .put(
-                                    &Path::from(llq_name.as_str()),
-                                    Bytes::from(llq_json).into(),
-                                )
-                                .await
-                                .unwrap();
-                            quarantine_indicator = " | 🚨 Registered & Published .llq";
-                        }
-
-                        // 3. Atomic Catalog CAS commit BEFORE advancing Kafka offset
-                        let committed_snap = catalog
-                            .commit_with_retry(16, |s| {
-                                s.register_segment(SegmentEntry {
-                                    segment_id: lls_name.clone(),
-                                    kind: SegmentKind::HotLls,
-                                    row_count,
-                                    min_epoch_rules: batch_rule_epoch,
-                                    kafka_partition: Some(partition),
-                                    kafka_offset_end: Some(offset_end),
-                                    created_at_ms: timestamp,
-                                });
-                                if has_quarantine {
-                                    s.register_segment(SegmentEntry {
-                                        segment_id: llq_name.clone(),
-                                        kind: SegmentKind::Quarantine,
-                                        row_count: quarantine_count,
-                                        min_epoch_rules: batch_rule_epoch,
-                                        kafka_partition: Some(partition),
-                                        kafka_offset_end: Some(offset_end),
-                                        created_at_ms: timestamp,
-                                    });
+        tokio::select! {
+            msg_res = consumer.recv() => {
+                if let Ok(m) = msg_res {
+                    if let Some(payload) = m.payload() {
+                        if let Ok(parsed_value) = serde_json::from_slice::<Value>(payload) {
+                            if buffer.current_record_index == 0 {
+                                if let Ok(snap) = catalog.load_latest() {
+                                    batch_rule_epoch = snap.epoch;
+                                    current_rules = snap.active_rules();
+                                    current_global_schema = snap.schema;
                                 }
-                                Ok(())
-                            })
-                            .expect("Failed to commit worker batch to catalog");
+                                batch_timer = TokioInstant::now();
+                            }
 
-                        // 4. Commit Kafka offset ONLY after durable catalog visibility
-                        consumer
-                            .commit_message(&m, CommitMode::Sync)
-                            .expect("Failed to commit Kafka offset");
+                            let shred_start = Instant::now();
+                            buffer.shred(
+                                String::new(),
+                                &parsed_value,
+                                0,
+                                0,
+                                &mut metrics,
+                                &current_global_schema,
+                                &current_rules,
+                            );
+                            buffer.finalize_record();
+                            metrics.total_shred_time_us += shred_start.elapsed().as_micros();
+                            metrics.total_events_shredded += 1;
 
-                        // 5. Notify Reconciler
-                        if has_quarantine {
-                            let _ = producer
-                                .send(
-                                    FutureRecord::to("llq_quarantine")
-                                        .payload(&llq_name)
-                                        .key("quarantine"),
-                                    std::time::Duration::from_secs(0),
+                            pending_offsets
+                                .entry(m.partition())
+                                .and_modify(|off| *off = (*off).max(m.offset()))
+                                .or_insert(m.offset());
+
+                            if buffer.current_record_index >= 1000 {
+                                flush_batch(
+                                    &mut buffer,
+                                    &mut metrics,
+                                    &mut pending_offsets,
+                                    batch_rule_epoch,
+                                    &mut last_ts,
+                                    &s3_mock,
+                                    &catalog,
+                                    &consumer,
+                                    &producer,
+                                    "size",
                                 )
                                 .await;
+                                batch_timer = TokioInstant::now();
+                            }
                         }
-                        let _ = producer
-                            .send(
-                                FutureRecord::to("lls_commits")
-                                    .payload(&lls_name)
-                                    .key("commit"),
-                                std::time::Duration::from_secs(0),
-                            )
-                            .await;
-
-                        metrics.total_commit_time_us += commit_start.elapsed().as_micros();
-
-                        println!(
-                            "📊 [Epoch {} | rules@{}] BATCH: {} rows ({} coerced, {} quarantined) | {} µs shred | 💾 {}{}",
-                            committed_snap.epoch,
-                            batch_rule_epoch,
-                            metrics.total_events_shredded,
-                            metrics.total_coerced,
-                            metrics.total_quarantined,
-                            metrics.total_shred_time_us,
-                            lls_name,
-                            quarantine_indicator
-                        );
-
-                        buffer.columns.clear();
-                        buffer.quarantine_log.clear();
-                        buffer.current_record_index = 0;
-                        buffer.next_local_sid = -1;
-                        metrics.reset_batch();
-                        batch_timer = TokioInstant::now();
                     }
                 }
+            }
+            _ = flush_ticker.tick() => {
+                if buffer.current_record_index > 0 && batch_timer.elapsed().as_millis() >= 100 {
+                    flush_batch(
+                        &mut buffer,
+                        &mut metrics,
+                        &mut pending_offsets,
+                        batch_rule_epoch,
+                        &mut last_ts,
+                        &s3_mock,
+                        &catalog,
+                        &consumer,
+                        &producer,
+                        "idle",
+                    )
+                    .await;
+                    batch_timer = TokioInstant::now();
+                }
+            }
+            _ = tokio::signal::ctrl_c() => {
+                println!(
+                    "\n🛑 SIGINT received — draining {} buffered record(s)...",
+                    buffer.current_record_index
+                );
+                if buffer.current_record_index > 0 {
+                    flush_batch(
+                        &mut buffer,
+                        &mut metrics,
+                        &mut pending_offsets,
+                        batch_rule_epoch,
+                        &mut last_ts,
+                        &s3_mock,
+                        &catalog,
+                        &consumer,
+                        &producer,
+                        "shutdown",
+                    )
+                    .await;
+                }
+                println!("✅ Worker drained cleanly. Exiting.");
+                break;
             }
         }
     }
