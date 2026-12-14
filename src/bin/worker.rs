@@ -210,8 +210,8 @@ async fn main() {
 
     let mut buffer = MicroBatchBuffer::new();
     let mut metrics = WorkerMetrics::new();
-    let mut current_global_schema: HashMap<String, i32> = boot_snap.schema;
     let mut current_rules: HashMap<String, CoercionRule> = boot_snap.active_rules();
+    let mut current_global_schema: HashMap<String, i32> = boot_snap.schema;
     let mut batch_rule_epoch: u64 = boot_snap.epoch;
     let mut last_ts: i64 = 0;
 
@@ -225,8 +225,8 @@ async fn main() {
                     if buffer.current_record_index == 0 {
                         if let Ok(snap) = catalog.load_latest() {
                             batch_rule_epoch = snap.epoch;
-                            current_global_schema = snap.schema;
                             current_rules = snap.active_rules();
+                            current_global_schema = snap.schema;
                         }
                     }
 
