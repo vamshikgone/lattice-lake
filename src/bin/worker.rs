@@ -1,10 +1,10 @@
 use bytes::Bytes;
 use lattice_lake::catalog::{Catalog, KeySpec, SegmentEntry, SegmentKind};
+use lattice_lake::object_storage::build_object_store_from_env;
 use lattice_lake::sandbox::CoercionRule;
 use lattice_lake::storage::{PhysicalValue, ShreddedColumn};
-use object_store::local::LocalFileSystem;
-use object_store::path::Path;
-use object_store::ObjectStore;
+use object_store::path::Path as ObjectPath;
+use object_store::{ObjectStore, PutPayload};
 use rdkafka::config::ClientConfig;
 use rdkafka::consumer::{CommitMode, Consumer, StreamConsumer};
 use rdkafka::producer::{FutureProducer, FutureRecord};
@@ -90,7 +90,6 @@ impl MicroBatchBuffer {
                 col.definition_levels.push(dl);
                 col.repetition_levels.push(rl);
 
-                // --- THE PRESSURE VALVE: Deterministic Hot-Path Coercion & Quarantine ---
                 let phys_val = match value {
                     Value::Number(n) if n.is_i64() => PhysicalValue::Int64(n.as_i64().unwrap()),
                     Value::Number(n) if n.is_f64() => PhysicalValue::Float64(n.as_f64().unwrap()),
@@ -192,7 +191,7 @@ async fn flush_batch(
     pending_offsets: &mut HashMap<i32, i64>,
     batch_rule_epoch: u64,
     last_ts: &mut i64,
-    s3_mock: &Arc<LocalFileSystem>,
+    store: &Arc<dyn ObjectStore>,
     catalog: &Catalog,
     consumer: &StreamConsumer,
     producer: &FutureProducer,
@@ -202,9 +201,11 @@ async fn flush_batch(
         return;
     }
 
-    let now_ms = chrono::Utc::now().timestamp_millis();
+    let now_utc = chrono::Utc::now();
+    let now_ms = now_utc.timestamp_millis();
     let timestamp = if now_ms <= *last_ts { *last_ts + 1 } else { now_ms };
     *last_ts = timestamp;
+    let partition_key = format!("dt={}", now_utc.format("%Y-%m-%d"));
 
     let lls_name = format!("segment_{}.lls", timestamp);
     let llq_name = format!("segment_{}.llq", timestamp);
@@ -219,24 +220,27 @@ async fn flush_batch(
 
     let commit_start = Instant::now();
 
-    // 1. Write main shredded segment to storage
+    // 1. Write main shredded segment to ObjectStore
     let shredded_json = serde_json::to_string(&buffer.columns).unwrap();
-    s3_mock
+    store
         .put(
-            &Path::from(lls_name.as_str()),
-            Bytes::from(shredded_json).into(),
+            &ObjectPath::from(lls_name.as_str()),
+            PutPayload::from(Bytes::from(shredded_json)),
         )
         .await
-        .unwrap();
+        .expect("Failed to write .lls segment to ObjectStore");
 
     // 2. Write quarantine segment if any records drifted
     let mut quarantine_indicator = "";
     if has_quarantine {
         let llq_json = serde_json::to_string_pretty(&buffer.quarantine_log).unwrap();
-        s3_mock
-            .put(&Path::from(llq_name.as_str()), Bytes::from(llq_json).into())
+        store
+            .put(
+                &ObjectPath::from(llq_name.as_str()),
+                PutPayload::from(Bytes::from(llq_json)),
+            )
             .await
-            .unwrap();
+            .expect("Failed to write .llq segment to ObjectStore");
         quarantine_indicator = " | 🚨 Registered & Published .llq";
     }
 
@@ -251,6 +255,7 @@ async fn flush_batch(
                 kafka_partition: partition,
                 kafka_offset_end: offset_end,
                 created_at_ms: timestamp,
+                partition: Some(partition_key.clone()),
             });
             if has_quarantine {
                 s.register_segment(SegmentEntry {
@@ -261,10 +266,12 @@ async fn flush_batch(
                     kafka_partition: partition,
                     kafka_offset_end: offset_end,
                     created_at_ms: timestamp,
+                    partition: Some(partition_key.clone()),
                 });
             }
             Ok(())
         })
+        .await
         .expect("Failed to commit worker batch to catalog");
 
     // 4. Commit Kafka offsets ONLY after durable catalog visibility
@@ -302,9 +309,10 @@ async fn flush_batch(
     metrics.total_commit_time_us += commit_start.elapsed().as_micros();
 
     println!(
-        "📊 [Epoch {} | rules@{} | flush={}] BATCH: {} rows ({} coerced, {} quarantined) | {} µs shred | 💾 {}{}",
+        "📊 [Epoch {} | rules@{} | {} | flush={}] BATCH: {} rows ({} coerced, {} quarantined) | {} µs shred | 💾 {}{}",
         committed_snap.epoch,
         batch_rule_epoch,
+        partition_key,
         reason,
         metrics.total_events_shredded,
         metrics.total_coerced,
@@ -322,11 +330,10 @@ async fn flush_batch(
 #[tokio::main]
 async fn main() {
     let pid = std::process::id();
-    let storage_path = std::env::current_dir().unwrap().join("lakehouse_storage");
-    std::fs::create_dir_all(&storage_path).unwrap();
-    let s3_mock = Arc::new(LocalFileSystem::new_with_prefix(&storage_path).unwrap());
-
-    let catalog = Catalog::open(&storage_path, KeySpec::Single("id".to_string()))
+    let (store, store_desc) =
+        build_object_store_from_env().expect("Failed to initialize ObjectStore");
+    let catalog = Catalog::open(Arc::clone(&store), KeySpec::Single("id".to_string()))
+        .await
         .expect("Failed to open catalog");
 
     let consumer: StreamConsumer = ClientConfig::new()
@@ -342,10 +349,10 @@ async fn main() {
         .unwrap();
     consumer.subscribe(&["json_stream_1"]).unwrap();
 
-    let boot_snap = catalog.load_latest().expect("Failed to load manifest");
+    let boot_snap = catalog.load_latest().await.expect("Failed to load manifest");
     println!(
-        "🚀 Worker (pid {}) Booted at Epoch {}: Catalog-Fenced Pressure Valve Active (Idle-Flush + SIGINT Drain)...",
-        pid, boot_snap.epoch
+        "🚀 Worker (pid {}) Booted at Epoch {} | Store: {}",
+        pid, boot_snap.epoch, store_desc
     );
 
     let mut buffer = MicroBatchBuffer::new();
@@ -367,7 +374,7 @@ async fn main() {
                     if let Some(payload) = m.payload() {
                         if let Ok(parsed_value) = serde_json::from_slice::<Value>(payload) {
                             if buffer.current_record_index == 0 {
-                                if let Ok(snap) = catalog.load_latest() {
+                                if let Ok(snap) = catalog.load_latest().await {
                                     batch_rule_epoch = snap.epoch;
                                     current_rules = snap.active_rules();
                                     current_global_schema = snap.schema;
@@ -401,7 +408,7 @@ async fn main() {
                                     &mut pending_offsets,
                                     batch_rule_epoch,
                                     &mut last_ts,
-                                    &s3_mock,
+                                    &store,
                                     &catalog,
                                     &consumer,
                                     &producer,
@@ -422,7 +429,7 @@ async fn main() {
                         &mut pending_offsets,
                         batch_rule_epoch,
                         &mut last_ts,
-                        &s3_mock,
+                        &store,
                         &catalog,
                         &consumer,
                         &producer,
@@ -444,7 +451,7 @@ async fn main() {
                         &mut pending_offsets,
                         batch_rule_epoch,
                         &mut last_ts,
-                        &s3_mock,
+                        &store,
                         &catalog,
                         &consumer,
                         &producer,

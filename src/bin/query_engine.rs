@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::fs::{self, File};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -8,15 +7,17 @@ use arrow::datatypes::Schema;
 use arrow::record_batch::{RecordBatch, RecordBatchReader};
 use datafusion::datasource::MemTable;
 use datafusion::prelude::*;
-use lattice_lake::catalog::{Catalog, KeySpec, SegmentKind};
+use lattice_lake::catalog::{Catalog, KeySpec, SegmentEntry, SegmentKind};
+use lattice_lake::object_storage::build_object_store_from_env;
 use lattice_lake::storage::{columns_to_record_batch, infer_unified_schema, ShreddedColumn};
+use object_store::path::Path as ObjectPath;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
-fn parse_epoch_arg() -> Option<u64> {
+fn parse_arg(flag: &str) -> Option<String> {
     let args: Vec<String> = std::env::args().collect();
     args.windows(2)
-        .find(|w| w[0] == "--epoch")
-        .and_then(|w| w[1].parse::<u64>().ok())
+        .find(|w| w[0] == flag)
+        .map(|w| w[1].clone())
 }
 
 fn align_batch_to_schema(
@@ -36,36 +37,72 @@ fn align_batch_to_schema(
 
 #[tokio::main]
 async fn main() -> datafusion::error::Result<()> {
-    println!("🔍 Booting LatticeLake DataFusion SQL Engine (Snapshot-Isolated)...");
+    println!("🔍 Booting LatticeLake DataFusion SQL Engine (ObjectStore + Partition Pruning)...");
     let start = Instant::now();
-    let storage_path = std::env::current_dir().unwrap().join("lakehouse_storage");
-    let catalog = Catalog::open(&storage_path, KeySpec::Single("id".to_string()))
+    let (store, store_desc) =
+        build_object_store_from_env().expect("Failed to initialize ObjectStore");
+    let catalog = Catalog::open(Arc::clone(&store), KeySpec::Single("id".to_string()))
+        .await
         .expect("Failed to open catalog");
 
-    let snapshot = match parse_epoch_arg() {
+    let snapshot = match parse_arg("--epoch").and_then(|s| s.parse::<u64>().ok()) {
         Some(ep) => {
             println!("🕰️ Time-Travel Mode: Loading Epoch {}", ep);
             catalog
                 .load_epoch(ep)
+                .await
                 .unwrap_or_else(|e| panic!("Could not load epoch {}: {}", ep, e))
         }
         None => catalog
             .load_latest()
+            .await
             .expect("Failed to load latest manifest"),
     };
 
-    let parquet_segs = snapshot.segments_by_kind(SegmentKind::Parquet);
-    let lls_segs: Vec<_> = snapshot
+    let partition_filter = parse_arg("--partition");
+    let all_readable: Vec<&SegmentEntry> = snapshot
         .active_segments
         .iter()
-        .filter(|s| matches!(s.kind, SegmentKind::HotLls | SegmentKind::BackfillLls))
+        .filter(|s| {
+            matches!(
+                s.kind,
+                SegmentKind::Parquet | SegmentKind::HotLls | SegmentKind::BackfillLls
+            )
+        })
         .collect();
+
+    let mut pruned_count = 0usize;
+    let mut parquet_segs: Vec<&SegmentEntry> = Vec::new();
+    let mut lls_segs: Vec<&SegmentEntry> = Vec::new();
+
+    for seg in all_readable {
+        if let Some(ref target_part) = partition_filter {
+            if seg.partition.as_deref() != Some(target_part.as_str()) {
+                pruned_count += 1;
+                continue;
+            }
+        }
+        match seg.kind {
+            SegmentKind::Parquet => parquet_segs.push(seg),
+            SegmentKind::HotLls | SegmentKind::BackfillLls => lls_segs.push(seg),
+            SegmentKind::Quarantine => {}
+        }
+    }
+
+    if let Some(ref part) = partition_filter {
+        println!(
+            "✂️ Partition Pruning ('{}'): skipped {} segment(s), reading {} Parquet + {} .lls",
+            part,
+            pruned_count,
+            parquet_segs.len(),
+            lls_segs.len()
+        );
+    }
 
     if parquet_segs.is_empty() && lls_segs.is_empty() {
         println!(
-            "ℹ️ Epoch {} has 0 readable segments ({} active quarantine files).",
-            snapshot.epoch,
-            snapshot.segments_by_kind(SegmentKind::Quarantine).len()
+            "ℹ️ Epoch {} ({}) has 0 matching readable segments.",
+            snapshot.epoch, store_desc
         );
         return Ok(());
     }
@@ -73,11 +110,15 @@ async fn main() -> datafusion::error::Result<()> {
     let mut raw_batches: Vec<RecordBatch> = Vec::new();
     let mut schemas: Vec<Schema> = Vec::new();
 
-    // 1. Read only exact Parquet files committed in this snapshot
     for seg in &parquet_segs {
-        let file = File::open(storage_path.join(&seg.segment_id))
-            .unwrap_or_else(|e| panic!("Missing Parquet segment {}: {}", seg.segment_id, e));
-        let reader = ParquetRecordBatchReaderBuilder::try_new(file)
+        let bytes = store
+            .get(&ObjectPath::from(seg.segment_id.as_str()))
+            .await
+            .unwrap_or_else(|e| panic!("Missing Parquet segment {}: {}", seg.segment_id, e))
+            .bytes()
+            .await
+            .expect("Failed to read Parquet bytes");
+        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes)
             .expect("Failed to read Parquet footer")
             .build()
             .expect("Failed to build Parquet reader");
@@ -87,13 +128,17 @@ async fn main() -> datafusion::error::Result<()> {
         }
     }
 
-    // 2. Read only exact HotLls / BackfillLls files committed in this snapshot
     if !lls_segs.is_empty() {
         let mut parsed_lls: Vec<HashMap<String, ShreddedColumn>> = Vec::new();
         for seg in &lls_segs {
-            let data = fs::read_to_string(storage_path.join(&seg.segment_id))
-                .unwrap_or_else(|e| panic!("Missing .lls segment {}: {}", seg.segment_id, e));
-            let cols: HashMap<String, ShreddedColumn> = serde_json::from_str(&data).unwrap();
+            let bytes = store
+                .get(&ObjectPath::from(seg.segment_id.as_str()))
+                .await
+                .unwrap_or_else(|e| panic!("Missing .lls segment {}: {}", seg.segment_id, e))
+                .bytes()
+                .await
+                .expect("Failed to read .lls bytes");
+            let cols: HashMap<String, ShreddedColumn> = serde_json::from_slice(&bytes).unwrap();
             parsed_lls.push(cols);
         }
         let lls_schema = infer_unified_schema(&parsed_lls);
@@ -103,7 +148,6 @@ async fn main() -> datafusion::error::Result<()> {
         }
     }
 
-    // 3. Unify schemas across Parquet + .lls and align all batches
     let unified_schema = Arc::new(Schema::try_merge(schemas)?);
     let mut aligned_batches = Vec::with_capacity(raw_batches.len());
     let mut total_rows = 0usize;
@@ -118,8 +162,9 @@ async fn main() -> datafusion::error::Result<()> {
     ctx.register_table("lattice_lake", Arc::new(mem_table))?;
 
     println!(
-        "🚀 [Epoch {}] Loaded {} rows ({} Parquet, {} hot .lls) in {:.2} ms.",
+        "🚀 [Epoch {} | {}] Loaded {} rows ({} Parquet, {} hot .lls) in {:.2} ms.",
         snapshot.epoch,
+        store_desc,
         total_rows,
         parquet_segs.len(),
         lls_segs.len(),
