@@ -1,11 +1,12 @@
 use crate::sandbox::CoercionRule;
+use bytes::Bytes;
+use futures::TryStreamExt;
+use object_store::path::Path as ObjectPath;
+use object_store::{ObjectStore, PutMode, PutOptions, PutPayload};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum KeySpec {
@@ -31,6 +32,8 @@ pub struct SegmentEntry {
     pub kafka_partition: Option<i32>,
     pub kafka_offset_end: Option<i64>,
     pub created_at_ms: i64,
+    #[serde(default)]
+    pub partition: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -64,7 +67,6 @@ impl CatalogSnapshot {
         }
     }
 
-    /// Returns only currently active coercion rules for hot-path workers.
     pub fn active_rules(&self) -> HashMap<String, CoercionRule> {
         self.rules
             .iter()
@@ -80,7 +82,6 @@ impl CatalogSnapshot {
             .collect()
     }
 
-    /// Idempotently registers a segment by segment_id.
     pub fn register_segment(&mut self, entry: SegmentEntry) {
         if !self
             .active_segments
@@ -91,7 +92,6 @@ impl CatalogSnapshot {
         }
     }
 
-    /// Promotes a rule with provenance. Returns true if state actually changed.
     pub fn promote_rule(
         &mut self,
         col: String,
@@ -118,7 +118,6 @@ impl CatalogSnapshot {
         true
     }
 
-    /// Disables a rule without erasing its provenance history.
     pub fn rollback_rule(&mut self, col: &str) -> bool {
         if let Some(prov) = self.rules.get_mut(col) {
             if prov.active {
@@ -129,24 +128,33 @@ impl CatalogSnapshot {
         false
     }
 
-    /// Atomically retires only the exact segments consumed by compaction,
-    /// preserving any newer segments appended concurrently by workers.
-    pub fn swap_compacted(&mut self, consumed_ids: &[String], compacted_entry: SegmentEntry) {
+    /// Atomically retires consumed segments and registers one or more compacted outputs.
+    pub fn swap_compacted_many(
+        &mut self,
+        consumed_ids: &[String],
+        compacted_entries: Vec<SegmentEntry>,
+    ) {
         let consumed: HashSet<&str> = consumed_ids.iter().map(|s| s.as_str()).collect();
         self.active_segments
             .retain(|seg| !consumed.contains(seg.segment_id.as_str()));
-        self.register_segment(compacted_entry);
+        for entry in compacted_entries {
+            self.register_segment(entry);
+        }
         for id in consumed_ids {
             if !self.retired_segments.contains(id) {
                 self.retired_segments.push(id.clone());
             }
         }
     }
+
+    pub fn swap_compacted(&mut self, consumed_ids: &[String], compacted_entry: SegmentEntry) {
+        self.swap_compacted_many(consumed_ids, vec![compacted_entry]);
+    }
 }
 
 #[derive(Debug)]
 pub enum CatalogError {
-    Io(std::io::Error),
+    Store(object_store::Error),
     Serde(serde_json::Error),
     EpochConflict { expected: u64, current: u64 },
     EpochNotFound(u64),
@@ -156,7 +164,7 @@ pub enum CatalogError {
 impl fmt::Display for CatalogError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            CatalogError::Io(e) => write!(f, "Catalog IO error: {}", e),
+            CatalogError::Store(e) => write!(f, "Catalog object_store error: {}", e),
             CatalogError::Serde(e) => write!(f, "Catalog serialization error: {}", e),
             CatalogError::EpochConflict { expected, current } => write!(
                 f,
@@ -173,9 +181,9 @@ impl fmt::Display for CatalogError {
 
 impl std::error::Error for CatalogError {}
 
-impl From<std::io::Error> for CatalogError {
-    fn from(e: std::io::Error) -> Self {
-        CatalogError::Io(e)
+impl From<object_store::Error> for CatalogError {
+    fn from(e: object_store::Error) -> Self {
+        CatalogError::Store(e)
     }
 }
 
@@ -187,60 +195,52 @@ impl From<serde_json::Error> for CatalogError {
 
 #[derive(Debug, Clone)]
 pub struct Catalog {
-    manifests_dir: PathBuf,
-}
-
-/// Writes bytes to a unique hidden temp file, fsyncs it, then atomically publishes it
-/// via POSIX hard_link (fails with AlreadyExists on CAS collision, never exposes 0-byte files).
-fn write_atomic_exclusive(target_path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(".tmp_{}_{}.json", std::process::id(), seq);
-    let tmp_path = target_path
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join(tmp_name);
-
-    {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-    }
-
-    let link_res = fs::hard_link(&tmp_path, target_path);
-    let _ = fs::remove_file(&tmp_path);
-    link_res
+    store: Arc<dyn ObjectStore>,
+    manifests_prefix: ObjectPath,
 }
 
 impl Catalog {
-    /// Opens (or atomically bootstraps at epoch 0) the versioned manifest catalog.
-    pub fn open(storage_root: impl AsRef<Path>, default_key_spec: KeySpec) -> Result<Self, CatalogError> {
-        let manifests_dir = storage_root.as_ref().join("manifests");
-        fs::create_dir_all(&manifests_dir)?;
+    /// Opens (or atomically bootstraps at epoch 0) the versioned manifest catalog
+    /// backed by any `ObjectStore` (LocalFileSystem, S3, MinIO, GCS, InMemory).
+    pub async fn open(
+        store: Arc<dyn ObjectStore>,
+        default_key_spec: KeySpec,
+    ) -> Result<Self, CatalogError> {
+        let catalog = Self {
+            store,
+            manifests_prefix: ObjectPath::from("manifests"),
+        };
 
-        let catalog = Self { manifests_dir };
-        if catalog.latest_epoch()?.is_none() {
+        if catalog.latest_epoch().await?.is_none() {
             let initial = CatalogSnapshot::empty(default_key_spec);
+            let bytes = Bytes::from(serde_json::to_vec_pretty(&initial)?);
             let path = catalog.manifest_path(0);
-            let bytes = serde_json::to_vec_pretty(&initial)?;
-            match write_atomic_exclusive(&path, &bytes) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    // Another process bootstrapped epoch 0 concurrently; safe to continue.
+            match catalog
+                .store
+                .put_opts(
+                    &path,
+                    PutPayload::from(bytes),
+                    PutOptions::from(PutMode::Create),
+                )
+                .await
+            {
+                Ok(_) => {}
+                Err(object_store::Error::AlreadyExists { .. }) => {
+                    // Concurrent bootstrap succeeded first; safe to continue.
                 }
-                Err(e) => return Err(CatalogError::Io(e)),
+                Err(e) => return Err(CatalogError::Store(e)),
             }
         }
 
         Ok(catalog)
     }
 
-    fn manifest_path(&self, epoch: u64) -> PathBuf {
-        self.manifests_dir
-            .join(format!("manifest_v{:08}.json", epoch))
+    pub fn store(&self) -> Arc<dyn ObjectStore> {
+        Arc::clone(&self.store)
+    }
+
+    fn manifest_path(&self, epoch: u64) -> ObjectPath {
+        ObjectPath::from(format!("manifests/manifest_v{:08}.json", epoch))
     }
 
     fn parse_epoch(file_name: &str) -> Option<u64> {
@@ -248,43 +248,57 @@ impl Catalog {
         stem.parse::<u64>().ok()
     }
 
-    pub fn latest_epoch(&self) -> Result<Option<u64>, CatalogError> {
-        let mut max_epoch: Option<u64> = None;
-        for entry in fs::read_dir(&self.manifests_dir)? {
-            let entry = entry?;
-            if let Some(name) = entry.file_name().to_str() {
-                if let Some(epoch) = Self::parse_epoch(name) {
-                    max_epoch = Some(max_epoch.map_or(epoch, |curr| curr.max(epoch)));
-                }
-            }
-        }
-        Ok(max_epoch)
+    pub async fn list_epochs(&self) -> Result<Vec<u64>, CatalogError> {
+        let metas = self
+            .store
+            .list(Some(&self.manifests_prefix))
+            .try_collect::<Vec<_>>()
+            .await?;
+
+        let mut epochs: Vec<u64> = metas
+            .iter()
+            .filter_map(|m| m.location.filename().and_then(Self::parse_epoch))
+            .collect();
+        epochs.sort_unstable();
+        Ok(epochs)
     }
 
-    pub fn load_epoch(&self, epoch: u64) -> Result<CatalogSnapshot, CatalogError> {
+    pub async fn latest_epoch(&self) -> Result<Option<u64>, CatalogError> {
+        Ok(self.list_epochs().await?.into_iter().last())
+    }
+
+    pub async fn load_epoch(&self, epoch: u64) -> Result<CatalogSnapshot, CatalogError> {
         let path = self.manifest_path(epoch);
-        if !path.exists() {
-            return Err(CatalogError::EpochNotFound(epoch));
-        }
-        let data = fs::read_to_string(&path)?;
-        Ok(serde_json::from_str(&data)?)
+        let result = match self.store.get(&path).await {
+            Ok(r) => r,
+            Err(object_store::Error::NotFound { .. }) => {
+                return Err(CatalogError::EpochNotFound(epoch))
+            }
+            Err(e) => return Err(CatalogError::Store(e)),
+        };
+        let bytes = result.bytes().await?;
+        Ok(serde_json::from_slice(&bytes)?)
     }
 
-    pub fn load_latest(&self) -> Result<CatalogSnapshot, CatalogError> {
+    pub async fn load_latest(&self) -> Result<CatalogSnapshot, CatalogError> {
         let epoch = self
-            .latest_epoch()?
+            .latest_epoch()
+            .await?
             .ok_or(CatalogError::EpochNotFound(0))?;
-        self.load_epoch(epoch)
+        self.load_epoch(epoch).await
     }
 
     /// Atomic Compare-And-Swap (CAS) commit fenced by `expected_epoch`.
-    /// Uses OS-level `O_CREAT | O_EXCL` (`create_new(true)`) so concurrent writers
-    /// targeting `expected_epoch + 1` cannot overwrite each other.
-    pub fn commit<F>(&self, expected_epoch: u64, mutate: F) -> Result<CatalogSnapshot, CatalogError>
+    /// Uses `PutMode::Create` (POSIX atomic link locally, `If-None-Match: *` on S3/MinIO).
+    pub async fn commit<F>(
+        &self,
+        expected_epoch: u64,
+        mutate: F,
+    ) -> Result<CatalogSnapshot, CatalogError>
     where
         F: FnOnce(&mut CatalogSnapshot) -> Result<(), CatalogError>,
     {
-        let current = self.latest_epoch()?.unwrap_or(0);
+        let current = self.latest_epoch().await?.unwrap_or(0);
         if current != expected_epoch {
             return Err(CatalogError::EpochConflict {
                 expected: expected_epoch,
@@ -292,27 +306,35 @@ impl Catalog {
             });
         }
 
-        let mut next = self.load_epoch(expected_epoch)?;
+        let mut next = self.load_epoch(expected_epoch).await?;
         next.epoch = expected_epoch + 1;
         mutate(&mut next)?;
 
         let target_path = self.manifest_path(next.epoch);
-        let bytes = serde_json::to_vec_pretty(&next)?;
-        match write_atomic_exclusive(&target_path, &bytes) {
-            Ok(()) => Ok(next),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                let latest = self.latest_epoch()?.unwrap_or(next.epoch);
+        let bytes = Bytes::from(serde_json::to_vec_pretty(&next)?);
+        match self
+            .store
+            .put_opts(
+                &target_path,
+                PutPayload::from(bytes),
+                PutOptions::from(PutMode::Create),
+            )
+            .await
+        {
+            Ok(_) => Ok(next),
+            Err(object_store::Error::AlreadyExists { .. }) => {
+                let latest = self.latest_epoch().await?.unwrap_or(next.epoch);
                 Err(CatalogError::EpochConflict {
                     expected: expected_epoch,
                     current: latest,
                 })
             }
-            Err(e) => Err(CatalogError::Io(e)),
+            Err(e) => Err(CatalogError::Store(e)),
         }
     }
 
-    /// Optimistic CAS retry loop for commutative updates (e.g., appending disjoint segments).
-    pub fn commit_with_retry<F>(
+    /// Optimistic CAS retry loop for commutative updates.
+    pub async fn commit_with_retry<F>(
         &self,
         max_retries: usize,
         mut mutate: F,
@@ -321,8 +343,8 @@ impl Catalog {
         F: FnMut(&mut CatalogSnapshot) -> Result<(), CatalogError>,
     {
         for _ in 0..=max_retries {
-            let latest = self.load_latest()?;
-            match self.commit(latest.epoch, &mut mutate) {
+            let latest = self.load_latest().await?;
+            match self.commit(latest.epoch, &mut mutate).await {
                 Ok(snap) => return Ok(snap),
                 Err(CatalogError::EpochConflict { .. }) => continue,
                 Err(e) => return Err(e),
@@ -335,23 +357,26 @@ impl Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use object_store::local::LocalFileSystem;
+    use object_store::memory::InMemory;
+    use std::fs;
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::Arc;
-    use std::thread;
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-    fn temp_storage_dir(label: &str) -> PathBuf {
+    fn temp_local_store(label: &str) -> (Arc<dyn ObjectStore>, PathBuf) {
         let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
         let dir = std::env::temp_dir().join(format!(
-            "lattice_catalog_test_{}_{}_{}",
+            "lattice_obj_catalog_test_{}_{}_{}",
             label,
             std::process::id(),
             id
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        dir
+        let store = Arc::new(LocalFileSystem::new_with_prefix(&dir).unwrap());
+        (store, dir)
     }
 
     fn dummy_segment(id: &str, kind: SegmentKind, epoch: u64) -> SegmentEntry {
@@ -363,32 +388,35 @@ mod tests {
             kafka_partition: Some(0),
             kafka_offset_end: Some(100),
             created_at_ms: 1797136000000,
+            partition: None,
         }
     }
 
-    #[test]
-    fn bootstraps_epoch_zero_and_fences_stale_writer() {
-        let dir = temp_storage_dir("fence");
-        let catalog = Catalog::open(&dir, KeySpec::Single("id".to_string())).unwrap();
+    #[tokio::test]
+    async fn bootstraps_epoch_zero_and_fences_stale_writer() {
+        let (store, dir) = temp_local_store("fence");
+        let catalog = Catalog::open(store, KeySpec::Single("id".to_string()))
+            .await
+            .unwrap();
 
-        let snap0 = catalog.load_latest().unwrap();
+        let snap0 = catalog.load_latest().await.unwrap();
         assert_eq!(snap0.epoch, 0);
 
-        // Writer A commits epoch 0 -> 1
         let snap1 = catalog
             .commit(0, |s| {
                 s.register_segment(dummy_segment("seg_a.lls", SegmentKind::HotLls, 0));
                 Ok(())
             })
+            .await
             .unwrap();
         assert_eq!(snap1.epoch, 1);
 
-        // Stale Writer B tries to commit against epoch 0 -> must be fenced out
         let err = catalog
             .commit(0, |s| {
                 s.register_segment(dummy_segment("seg_b.lls", SegmentKind::HotLls, 0));
                 Ok(())
             })
+            .await
             .unwrap_err();
 
         assert!(matches!(
@@ -402,73 +430,79 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn concurrent_writers_never_lose_segments_with_cas_retry() {
-        let dir = temp_storage_dir("concurrent");
-        let catalog = Arc::new(Catalog::open(&dir, KeySpec::Single("id".to_string())).unwrap());
+    #[tokio::test]
+    async fn concurrent_writers_never_lose_segments_with_cas_retry() {
+        let (store, dir) = temp_local_store("concurrent");
+        let catalog = Arc::new(
+            Catalog::open(store, KeySpec::Single("id".to_string()))
+                .await
+                .unwrap(),
+        );
 
         let mut handles = Vec::new();
         for worker_id in 0..8 {
             let cat = Arc::clone(&catalog);
-            handles.push(thread::spawn(move || {
+            handles.push(tokio::spawn(async move {
                 cat.commit_with_retry(64, |s| {
                     let seg_name = format!("worker_{}_seg.lls", worker_id);
                     s.register_segment(dummy_segment(&seg_name, SegmentKind::HotLls, s.epoch));
                     Ok(())
                 })
+                .await
                 .unwrap();
             }));
         }
 
         for h in handles {
-            h.join().unwrap();
+            h.await.unwrap();
         }
 
-        let final_snap = catalog.load_latest().unwrap();
+        let final_snap = catalog.load_latest().await.unwrap();
         assert_eq!(final_snap.epoch, 8);
         assert_eq!(final_snap.active_segments.len(), 8);
 
         let _ = fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn compaction_swap_preserves_concurrently_appended_segments() {
-        let dir = temp_storage_dir("compact_swap");
-        let catalog = Catalog::open(&dir, KeySpec::Single("id".to_string())).unwrap();
+    #[tokio::test]
+    async fn compaction_swap_preserves_concurrently_appended_segments() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let catalog = Catalog::open(store, KeySpec::Single("id".to_string()))
+            .await
+            .unwrap();
 
-        // Epoch 1: Worker commits seg_1 and seg_2
         let snap1 = catalog
             .commit(0, |s| {
                 s.register_segment(dummy_segment("seg_1.lls", SegmentKind::HotLls, 0));
                 s.register_segment(dummy_segment("seg_2.lls", SegmentKind::HotLls, 0));
                 Ok(())
             })
+            .await
             .unwrap();
 
-        // Compactor snapshots seg_1 and seg_2 at epoch 1
         let consumed: Vec<String> = snap1
             .active_segments
             .iter()
             .map(|s| s.segment_id.clone())
             .collect();
 
-        // While compactor is running, Worker commits seg_3 at epoch 2
         catalog
             .commit(1, |s| {
                 s.register_segment(dummy_segment("seg_3.lls", SegmentKind::HotLls, 1));
                 Ok(())
             })
+            .await
             .unwrap();
 
-        // Compactor finishes and commits via CAS retry -> seg_3 MUST survive
         let snap3 = catalog
             .commit_with_retry(8, |s| {
-                s.swap_compacted(
-                    &consumed,
-                    dummy_segment("compacted_1.parquet", SegmentKind::Parquet, s.epoch),
-                );
+                let mut compacted =
+                    dummy_segment("data/dt=2026-12-13/compacted_1.parquet", SegmentKind::Parquet, s.epoch);
+                compacted.partition = Some("dt=2026-12-13".to_string());
+                s.swap_compacted(&consumed, compacted);
                 Ok(())
             })
+            .await
             .unwrap();
 
         assert_eq!(snap3.epoch, 3);
@@ -478,22 +512,21 @@ mod tests {
             .map(|s| s.segment_id.as_str())
             .collect();
         assert!(active_ids.contains("seg_3.lls"));
-        assert!(active_ids.contains("compacted_1.parquet"));
+        assert!(active_ids.contains("data/dt=2026-12-13/compacted_1.parquet"));
         assert!(!active_ids.contains("seg_1.lls"));
         assert!(!active_ids.contains("seg_2.lls"));
         assert_eq!(snap3.retired_segments.len(), 2);
 
-        // Time-travel check: epoch 1 still has seg_1 and seg_2 intact
-        let historical = catalog.load_epoch(1).unwrap();
+        let historical = catalog.load_epoch(1).await.unwrap();
         assert_eq!(historical.active_segments.len(), 2);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn rule_promotion_and_rollback_preserve_provenance() {
-        let dir = temp_storage_dir("rules");
-        let catalog = Catalog::open(&dir, KeySpec::Single("id".to_string())).unwrap();
+    #[tokio::test]
+    async fn rule_promotion_and_rollback_preserve_provenance() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let catalog = Catalog::open(store, KeySpec::Single("id".to_string()))
+            .await
+            .unwrap();
 
         let snap1 = catalog
             .commit(0, |s| {
@@ -506,6 +539,7 @@ mod tests {
                 assert!(changed);
                 Ok(())
             })
+            .await
             .unwrap();
 
         assert_eq!(
@@ -514,18 +548,16 @@ mod tests {
         );
         assert_eq!(snap1.rules["id"].promoted_at_epoch, 1);
 
-        // Rollback flips active = false without deleting provenance
         let snap2 = catalog
             .commit(1, |s| {
                 assert!(s.rollback_rule("id"));
                 Ok(())
             })
+            .await
             .unwrap();
 
         assert!(snap2.active_rules().is_empty());
         assert_eq!(snap2.rules["id"].source_llq, "seg_1.llq");
         assert!(!snap2.rules["id"].active);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 }
