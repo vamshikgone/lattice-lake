@@ -36,6 +36,19 @@ pub struct SegmentEntry {
     pub partition: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum RuleState {
+    Shadow,
+    Active,
+    RolledBack,
+}
+
+impl Default for RuleState {
+    fn default() -> Self {
+        RuleState::Active
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RuleProvenance {
     pub rule: CoercionRule,
@@ -43,6 +56,18 @@ pub struct RuleProvenance {
     pub source_llq: String,
     pub pass_rate: f64,
     pub active: bool,
+    #[serde(default)]
+    pub state: RuleState,
+    #[serde(default)]
+    pub shadow_samples: usize,
+    #[serde(default)]
+    pub shadow_successes: usize,
+    #[serde(default)]
+    pub live_samples: usize,
+    #[serde(default)]
+    pub live_failures: usize,
+    #[serde(default)]
+    pub rollback_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,8 +95,16 @@ impl CatalogSnapshot {
     pub fn active_rules(&self) -> HashMap<String, CoercionRule> {
         self.rules
             .iter()
-            .filter(|(_, prov)| prov.active)
-            .map(|(col, prov)| (col.clone(), prov.rule))
+            .filter(|(_, prov)| prov.active && prov.state == RuleState::Active)
+            .map(|(col, prov)| (col.clone(), prov.rule.clone()))
+            .collect()
+    }
+
+    pub fn shadow_rules(&self) -> HashMap<String, CoercionRule> {
+        self.rules
+            .iter()
+            .filter(|(_, prov)| prov.state == RuleState::Shadow)
+            .map(|(col, prov)| (col.clone(), prov.rule.clone()))
             .collect()
     }
 
@@ -92,6 +125,7 @@ impl CatalogSnapshot {
         }
     }
 
+    /// Directly promotes a rule to Active (used for immediate promotion or manual override).
     pub fn promote_rule(
         &mut self,
         col: String,
@@ -100,7 +134,7 @@ impl CatalogSnapshot {
         pass_rate: f64,
     ) -> bool {
         if let Some(existing) = self.rules.get(&col) {
-            if existing.active && existing.rule == rule {
+            if existing.active && existing.state == RuleState::Active && existing.rule == rule {
                 return false;
             }
         }
@@ -113,22 +147,145 @@ impl CatalogSnapshot {
                 source_llq,
                 pass_rate,
                 active: true,
+                state: RuleState::Active,
+                shadow_samples: 0,
+                shadow_successes: 0,
+                live_samples: 0,
+                live_failures: 0,
+                rollback_reason: None,
             },
         );
         true
     }
 
+    /// Registers a newly synthesized rule in Shadow mode before activating on the hot path.
+    pub fn register_shadow_rule(
+        &mut self,
+        col: String,
+        rule: CoercionRule,
+        source_llq: String,
+        pass_rate: f64,
+    ) -> bool {
+        if let Some(existing) = self.rules.get(&col) {
+            if existing.rule == rule
+                && matches!(existing.state, RuleState::Shadow | RuleState::Active)
+            {
+                return false;
+            }
+        }
+        let target_epoch = self.epoch;
+        self.rules.insert(
+            col,
+            RuleProvenance {
+                rule,
+                promoted_at_epoch: target_epoch,
+                source_llq,
+                pass_rate,
+                active: false,
+                state: RuleState::Shadow,
+                shadow_samples: 0,
+                shadow_successes: 0,
+                live_samples: 0,
+                live_failures: 0,
+                rollback_reason: None,
+            },
+        );
+        true
+    }
+
+    /// Records shadow evaluation results. Returns `Some(true)` if promoted to Active,
+    /// `Some(false)` if rejected/rolled back, or `None` if still collecting samples.
+    pub fn record_shadow_observation(
+        &mut self,
+        col: &str,
+        samples: usize,
+        successes: usize,
+        min_samples: usize,
+        min_pass_rate: f64,
+    ) -> Option<bool> {
+        let target_epoch = self.epoch;
+        let prov = self.rules.get_mut(col)?;
+        if prov.state != RuleState::Shadow {
+            return None;
+        }
+        prov.shadow_samples += samples;
+        prov.shadow_successes += successes;
+
+        if prov.shadow_samples < min_samples {
+            return None;
+        }
+
+        let rate = prov.shadow_successes as f64 / prov.shadow_samples as f64;
+        prov.pass_rate = rate;
+        if rate >= min_pass_rate {
+            prov.state = RuleState::Active;
+            prov.active = true;
+            prov.promoted_at_epoch = target_epoch;
+            prov.rollback_reason = None;
+            Some(true)
+        } else {
+            prov.state = RuleState::RolledBack;
+            prov.active = false;
+            prov.rollback_reason = Some(format!(
+                "Shadow validation failed: {:.1}% pass rate ({}/{}) below {:.1}%",
+                rate * 100.0,
+                prov.shadow_successes,
+                prov.shadow_samples,
+                min_pass_rate * 100.0
+            ));
+            Some(false)
+        }
+    }
+
+    /// Records live hot-path telemetry for an Active rule. Returns `true` if the rule
+    /// breached `max_failure_rate` and was automatically rolled back.
+    pub fn record_live_observation(
+        &mut self,
+        col: &str,
+        samples: usize,
+        failures: usize,
+        min_samples: usize,
+        max_failure_rate: f64,
+    ) -> bool {
+        let prov = match self.rules.get_mut(col) {
+            Some(p) if p.state == RuleState::Active => p,
+            _ => return false,
+        };
+        prov.live_samples += samples;
+        prov.live_failures += failures;
+
+        if prov.live_samples < min_samples {
+            return false;
+        }
+
+        let fail_rate = prov.live_failures as f64 / prov.live_samples as f64;
+        if fail_rate > max_failure_rate {
+            prov.state = RuleState::RolledBack;
+            prov.active = false;
+            prov.rollback_reason = Some(format!(
+                "Auto-rollback on live regression: {:.1}% failure rate ({}/{}) exceeded {:.1}%",
+                fail_rate * 100.0,
+                prov.live_failures,
+                prov.live_samples,
+                max_failure_rate * 100.0
+            ));
+            return true;
+        }
+        false
+    }
+
     pub fn rollback_rule(&mut self, col: &str) -> bool {
         if let Some(prov) = self.rules.get_mut(col) {
-            if prov.active {
+            if prov.active || prov.state != RuleState::RolledBack {
                 prov.active = false;
+                prov.state = RuleState::RolledBack;
+                prov.rollback_reason = Some("Manual rollback".to_string());
                 return true;
             }
         }
         false
     }
 
-    /// Atomically retires consumed segments and registers one or more compacted outputs.
     pub fn swap_compacted_many(
         &mut self,
         consumed_ids: &[String],
@@ -200,8 +357,6 @@ pub struct Catalog {
 }
 
 impl Catalog {
-    /// Opens (or atomically bootstraps at epoch 0) the versioned manifest catalog
-    /// backed by any `ObjectStore` (LocalFileSystem, S3, MinIO, GCS, InMemory).
     pub async fn open(
         store: Arc<dyn ObjectStore>,
         default_key_spec: KeySpec,
@@ -225,9 +380,7 @@ impl Catalog {
                 .await
             {
                 Ok(_) => {}
-                Err(object_store::Error::AlreadyExists { .. }) => {
-                    // Concurrent bootstrap succeeded first; safe to continue.
-                }
+                Err(object_store::Error::AlreadyExists { .. }) => {}
                 Err(e) => return Err(CatalogError::Store(e)),
             }
         }
@@ -288,8 +441,6 @@ impl Catalog {
         self.load_epoch(epoch).await
     }
 
-    /// Atomic Compare-And-Swap (CAS) commit fenced by `expected_epoch`.
-    /// Uses `PutMode::Create` (POSIX atomic link locally, `If-None-Match: *` on S3/MinIO).
     pub async fn commit<F>(
         &self,
         expected_epoch: u64,
@@ -333,7 +484,6 @@ impl Catalog {
         }
     }
 
-    /// Optimistic CAS retry loop for commutative updates.
     pub async fn commit_with_retry<F>(
         &self,
         max_retries: usize,
@@ -496,8 +646,11 @@ mod tests {
 
         let snap3 = catalog
             .commit_with_retry(8, |s| {
-                let mut compacted =
-                    dummy_segment("data/dt=2026-12-13/compacted_1.parquet", SegmentKind::Parquet, s.epoch);
+                let mut compacted = dummy_segment(
+                    "data/dt=2026-12-13/compacted_1.parquet",
+                    SegmentKind::Parquet,
+                    s.epoch,
+                );
                 compacted.partition = Some("dt=2026-12-13".to_string());
                 s.swap_compacted(&consumed, compacted);
                 Ok(())
@@ -559,5 +712,99 @@ mod tests {
         assert!(snap2.active_rules().is_empty());
         assert_eq!(snap2.rules["id"].source_llq, "seg_1.llq");
         assert!(!snap2.rules["id"].active);
+        assert_eq!(snap2.rules["id"].state, RuleState::RolledBack);
+    }
+
+    #[tokio::test]
+    async fn shadow_rule_promotes_after_clearing_threshold() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let catalog = Catalog::open(store, KeySpec::Single("id".to_string()))
+            .await
+            .unwrap();
+
+        let snap1 = catalog
+            .commit(0, |s| {
+                assert!(s.register_shadow_rule(
+                    "id".to_string(),
+                    CoercionRule::ExtractLeadingInt,
+                    "seg_1.llq".to_string(),
+                    1.0,
+                ));
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        assert!(snap1.active_rules().is_empty());
+        assert_eq!(
+            snap1.shadow_rules().get("id"),
+            Some(&CoercionRule::ExtractLeadingInt)
+        );
+
+        // First observation below min_samples (20) -> stays Shadow
+        let snap2 = catalog
+            .commit(1, |s| {
+                assert_eq!(s.record_shadow_observation("id", 10, 10, 20, 0.95), None);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(snap2.rules["id"].state, RuleState::Shadow);
+
+        // Second observation clears threshold -> promotes to Active
+        let snap3 = catalog
+            .commit(2, |s| {
+                assert_eq!(
+                    s.record_shadow_observation("id", 15, 15, 20, 0.95),
+                    Some(true)
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(snap3.rules["id"].state, RuleState::Active);
+        assert_eq!(
+            snap3.active_rules().get("id"),
+            Some(&CoercionRule::ExtractLeadingInt)
+        );
+    }
+
+    #[tokio::test]
+    async fn active_rule_auto_rolls_back_on_live_regression() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let catalog = Catalog::open(store, KeySpec::Single("id".to_string()))
+            .await
+            .unwrap();
+
+        catalog
+            .commit(0, |s| {
+                s.promote_rule(
+                    "id".to_string(),
+                    CoercionRule::ExtractLeadingInt,
+                    "seg_1.llq".to_string(),
+                    1.0,
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        // Live stream experiences 40% failures (exceeds 15% max_failure_rate) -> auto-rollback
+        let snap2 = catalog
+            .commit(1, |s| {
+                let rolled_back = s.record_live_observation("id", 20, 8, 10, 0.15);
+                assert!(rolled_back);
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        assert!(snap2.active_rules().is_empty());
+        assert_eq!(snap2.rules["id"].state, RuleState::RolledBack);
+        assert!(snap2.rules["id"]
+            .rollback_reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Auto-rollback on live regression"));
     }
 }

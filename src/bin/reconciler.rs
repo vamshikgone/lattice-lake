@@ -1,5 +1,5 @@
 use bytes::Bytes;
-use lattice_lake::catalog::{Catalog, KeySpec, SegmentEntry, SegmentKind};
+use lattice_lake::catalog::{Catalog, KeySpec, RuleState, SegmentEntry, SegmentKind};
 use lattice_lake::object_storage::build_object_store_from_env;
 use lattice_lake::router::{RoutingDecision, VectorRouter};
 use lattice_lake::sandbox::{validate_rule_on_batch, CoercionRule, SandboxConfig};
@@ -14,6 +14,11 @@ use std::collections::HashMap;
 use std::fs;
 use std::sync::Arc;
 use std::time::Instant;
+
+const SHADOW_MIN_SAMPLES: usize = 10;
+const SHADOW_MIN_PASS_RATE: f64 = 0.95;
+const LIVE_ROLLBACK_MIN_SAMPLES: usize = 10;
+const LIVE_ROLLBACK_MAX_FAILURE_RATE: f64 = 0.15;
 
 fn parse_llq_columns(raw: &str) -> HashMap<String, Vec<String>> {
     let mut columns: HashMap<String, Vec<String>> = HashMap::new();
@@ -73,13 +78,25 @@ fn parse_llq_columns(raw: &str) -> HashMap<String, Vec<String>> {
     columns
 }
 
-fn coerce_to_physical(rule: CoercionRule, raw: &str) -> Option<PhysicalValue> {
+fn coerce_to_physical(rule: &CoercionRule, raw: &str) -> Option<PhysicalValue> {
     let healed = rule.apply(raw)?;
     match rule {
         CoercionRule::StripCurrencyToInt | CoercionRule::ExtractLeadingInt => {
             healed.parse::<i64>().ok().map(PhysicalValue::Int64)
         }
         CoercionRule::ExtractIsoDate => Some(PhysicalValue::String(healed)),
+        CoercionRule::RegexExtract {
+            target_type,
+            ..
+        } => match target_type {
+            lattice_lake::sandbox::TargetType::Int64 => {
+                healed.parse::<i64>().ok().map(PhysicalValue::Int64)
+            }
+            lattice_lake::sandbox::TargetType::Float64 => {
+                healed.parse::<f64>().ok().map(PhysicalValue::Float64)
+            }
+            lattice_lake::sandbox::TargetType::Utf8 => Some(PhysicalValue::String(healed)),
+        },
     }
 }
 
@@ -99,7 +116,7 @@ async fn backfill_llq_segment(
         let mut rep_levels = Vec::with_capacity(raw_values.len());
 
         for raw in raw_values {
-            if let Some(phys) = coerce_to_physical(*rule, raw) {
+            if let Some(phys) = coerce_to_physical(rule, raw) {
                 phys_values.push(phys);
                 def_levels.push(1);
                 rep_levels.push(0);
@@ -145,7 +162,7 @@ async fn backfill_llq_segment(
 
 #[tokio::main]
 async fn main() {
-    println!("⚖️ Event-Driven Neurosymbolic Reconciler Booting (ObjectStore + Catalog)...");
+    println!("⚖️ Event-Driven Neurosymbolic Reconciler Booting (Shadow Mode + Auto-Rollback)...");
     let (store, store_desc) =
         build_object_store_from_env().expect("Failed to initialize ObjectStore");
     let catalog = Catalog::open(Arc::clone(&store), KeySpec::Single("id".to_string()))
@@ -161,12 +178,12 @@ async fn main() {
 
     let boot_snap = catalog.load_latest().await.expect("Failed to load manifest");
     println!(
-        "🧠 Ready at Epoch {} | Store: {} ({} clusters, {} active rules, {} schema paths).",
+        "🧠 Ready at Epoch {} | Store: {} ({} clusters, {} active rules, {} shadow rules).",
         boot_snap.epoch,
         store_desc,
         router.cluster_count(),
         boot_snap.active_rules().len(),
-        boot_snap.schema.len()
+        boot_snap.shadow_rules().len()
     );
 
     let consumer: StreamConsumer = ClientConfig::new()
@@ -209,37 +226,74 @@ async fn main() {
                             let heal_start = Instant::now();
                             let latest = catalog.load_latest().await.expect("Failed to load manifest");
                             let active_rules = latest.active_rules();
+                            let shadow_rules = latest.shadow_rules();
                             let column_batches = parse_llq_columns(raw);
 
-                            let mut new_rule_promotions: Vec<(String, CoercionRule, f64)> =
+                            let mut direct_promotions: Vec<(String, CoercionRule, f64)> =
                                 Vec::new();
+                            let mut shadow_registrations: Vec<(String, CoercionRule, f64)> =
+                                Vec::new();
+                            let mut shadow_observations: Vec<(String, usize, usize)> = Vec::new();
+                            let mut live_regressions: Vec<(String, usize, usize)> = Vec::new();
                             let mut healed_inputs: Vec<(String, CoercionRule, Vec<String>)> =
                                 Vec::new();
                             let mut had_tier3 = false;
 
                             for (col, values) in column_batches {
                                 let refs: Vec<&str> = values.iter().map(|s| s.as_str()).collect();
+                                let batch_n = refs.len();
 
-                                if let Some(&existing_rule) = active_rules.get(&col) {
+                                // 1. If an Active rule exists, check for live regression or fast-path heal
+                                if let Some(existing_rule) = active_rules.get(&col) {
                                     let report = validate_rule_on_batch(
                                         existing_rule,
                                         &refs,
                                         &[],
                                         &SandboxConfig::default(),
                                     );
+                                    let successes =
+                                        (report.success_rate * batch_n as f64).round() as usize;
+                                    let failures = batch_n.saturating_sub(successes);
+
+                                    if failures > 0 {
+                                        live_regressions.push((col.clone(), batch_n, failures));
+                                    }
+
                                     if report.passed {
                                         println!(
-                                            "⚡ [Epoch {}] TIER 0 Fast-Path '{}' ({:.1}% pass) -> {:?} [Zero ML]",
+                                            "⚡ [Epoch {}] TIER 0 Fast-Path '{}' ({:.1}% pass) -> {} [Zero ML]",
                                             latest.epoch,
                                             col,
                                             report.success_rate * 100.0,
-                                            existing_rule
+                                            existing_rule.short_name()
                                         );
-                                        healed_inputs.push((col, existing_rule, values));
+                                        healed_inputs.push((col, existing_rule.clone(), values));
                                         continue;
                                     }
                                 }
 
+                                // 2. Evaluate Shadow rule if one is currently under observation
+                                if let Some(shadow_rule) = shadow_rules.get(&col) {
+                                    let s_report = validate_rule_on_batch(
+                                        shadow_rule,
+                                        &refs,
+                                        &[],
+                                        &SandboxConfig::default(),
+                                    );
+                                    let s_ok =
+                                        (s_report.success_rate * batch_n as f64).round() as usize;
+                                    shadow_observations.push((col.clone(), batch_n, s_ok));
+                                    println!(
+                                        "🌒 [Epoch {}] SHADOW eval '{}' -> {} ({:.1}% pass across {} samples)",
+                                        latest.epoch,
+                                        col,
+                                        shadow_rule.short_name(),
+                                        s_report.success_rate * 100.0,
+                                        batch_n
+                                    );
+                                }
+
+                                // 3. Route through Tier 1 / Tier 2 / Tier 3
                                 match router.route_batch(&col, &refs, &[]) {
                                     Ok(RoutingDecision::Tier1AutoRouted {
                                         cluster_name,
@@ -247,47 +301,69 @@ async fn main() {
                                         similarity,
                                         ..
                                     }) => {
-                                        let is_new = active_rules.get(&col) != Some(&rule);
+                                        let is_regex =
+                                            matches!(rule, CoercionRule::RegexExtract { .. });
+                                        let already_tracked = active_rules.get(&col) == Some(&rule)
+                                            || shadow_rules.get(&col) == Some(&rule);
                                         println!(
-                                            "⚡ [Epoch {}] TIER 1 Auto-Routed '{}' via '{}' ({:.2}%) -> {:?}{}",
+                                            "⚡ [Epoch {}] TIER 1 Auto-Routed '{}' via '{}' ({:.2}%) -> {}",
                                             latest.epoch,
                                             col,
                                             cluster_name,
                                             similarity * 100.0,
-                                            rule,
-                                            if is_new { " [NEW RULE]" } else { " [Rule Active]" }
+                                            rule.short_name()
                                         );
-                                        if is_new {
-                                            new_rule_promotions.push((
-                                                col.clone(),
-                                                rule,
-                                                similarity as f64,
-                                            ));
+                                        if !already_tracked {
+                                            if is_regex {
+                                                shadow_registrations.push((
+                                                    col.clone(),
+                                                    rule.clone(),
+                                                    similarity as f64,
+                                                ));
+                                            } else {
+                                                direct_promotions.push((
+                                                    col.clone(),
+                                                    rule.clone(),
+                                                    similarity as f64,
+                                                ));
+                                            }
                                         }
-                                        healed_inputs.push((col, rule, values));
+                                        if !is_regex || active_rules.get(&col) == Some(&rule) {
+                                            healed_inputs.push((col, rule, values));
+                                        } else {
+                                            had_tier3 = true;
+                                        }
                                     }
                                     Ok(RoutingDecision::Tier2SelfHealed {
                                         cluster_name,
                                         rule,
                                         report,
                                     }) => {
-                                        let is_new = active_rules.get(&col) != Some(&rule);
+                                        let is_regex =
+                                            matches!(rule, CoercionRule::RegexExtract { .. });
                                         println!(
-                                            "✅ [Epoch {}] TIER 2 Self-Healed '{}' ({:.1}% pass) -> {:?} [Learned '{}']",
+                                            "✅ [Epoch {}] TIER 2 Self-Healed '{}' ({:.1}% pass) -> {} [Learned '{}']",
                                             latest.epoch,
                                             col,
                                             report.success_rate * 100.0,
-                                            rule,
+                                            rule.short_name(),
                                             cluster_name
                                         );
-                                        if is_new {
-                                            new_rule_promotions.push((
+                                        if is_regex {
+                                            shadow_registrations.push((
                                                 col.clone(),
                                                 rule,
                                                 report.success_rate as f64,
                                             ));
+                                            had_tier3 = true;
+                                        } else {
+                                            direct_promotions.push((
+                                                col.clone(),
+                                                rule.clone(),
+                                                report.success_rate as f64,
+                                            ));
+                                            healed_inputs.push((col, rule, values));
                                         }
-                                        healed_inputs.push((col, rule, values));
                                     }
                                     Ok(RoutingDecision::Tier3Quarantined { reason }) => {
                                         println!(
@@ -310,15 +386,78 @@ async fn main() {
                                 (0, 0, None)
                             };
 
-                            if !new_rule_promotions.is_empty() || backfill_meta.is_some() {
+                            let has_state_change = !direct_promotions.is_empty()
+                                || !shadow_registrations.is_empty()
+                                || !shadow_observations.is_empty()
+                                || !live_regressions.is_empty()
+                                || backfill_meta.is_some();
+
+                            if has_state_change {
                                 let fully_healed =
                                     !had_tier3 && unhealed_n == 0 && backfill_meta.is_some();
                                 let new_snap = catalog
                                     .commit_with_retry(16, |s| {
-                                        for (col, rule, pass_rate) in &new_rule_promotions {
+                                        for (col, samples, failures) in &live_regressions {
+                                            if s.record_live_observation(
+                                                col,
+                                                *samples,
+                                                *failures,
+                                                LIVE_ROLLBACK_MIN_SAMPLES,
+                                                LIVE_ROLLBACK_MAX_FAILURE_RATE,
+                                            ) {
+                                                let reason = s
+                                                    .rules
+                                                    .get(col)
+                                                    .and_then(|p| p.rollback_reason.clone())
+                                                    .unwrap_or_default();
+                                                println!(
+                                                    "⏪ [Epoch {}] AUTO-ROLLBACK '{}' -> {:?}: {}",
+                                                    s.epoch,
+                                                    col,
+                                                    RuleState::RolledBack,
+                                                    reason
+                                                );
+                                            }
+                                        }
+                                        for (col, rule, pass_rate) in &shadow_registrations {
+                                            if s.register_shadow_rule(
+                                                col.clone(),
+                                                rule.clone(),
+                                                file_name.to_string(),
+                                                *pass_rate,
+                                            ) {
+                                                println!(
+                                                    "🌒 [Epoch {}] Registered SHADOW rule '{}' -> {}",
+                                                    s.epoch,
+                                                    col,
+                                                    rule.short_name()
+                                                );
+                                            }
+                                        }
+                                        for (col, samples, ok) in &shadow_observations {
+                                            if let Some(promoted) = s.record_shadow_observation(
+                                                col,
+                                                *samples,
+                                                *ok,
+                                                SHADOW_MIN_SAMPLES,
+                                                SHADOW_MIN_PASS_RATE,
+                                            ) {
+                                                println!(
+                                                    "🌗 [Epoch {}] Shadow transition for '{}': {}",
+                                                    s.epoch,
+                                                    col,
+                                                    if promoted {
+                                                        "PROMOTED -> Active"
+                                                    } else {
+                                                        "REJECTED -> RolledBack"
+                                                    }
+                                                );
+                                            }
+                                        }
+                                        for (col, rule, pass_rate) in &direct_promotions {
                                             s.promote_rule(
                                                 col.clone(),
-                                                *rule,
+                                                rule.clone(),
                                                 file_name.to_string(),
                                                 *pass_rate,
                                             );

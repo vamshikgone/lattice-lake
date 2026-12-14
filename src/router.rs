@@ -9,7 +9,9 @@ use hf_hub::{api::sync::Api, Repo, RepoType};
 use serde::{Deserialize, Serialize};
 use tokenizers::Tokenizer;
 
-use crate::sandbox::{probe_batch, validate_rule_on_batch, CoercionRule, SandboxConfig, SandboxReport};
+use crate::sandbox::{
+    probe_batch, validate_rule_on_batch, CoercionRule, SandboxConfig, SandboxReport,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KnownCluster {
@@ -95,7 +97,6 @@ impl VectorRouter {
         Ok(())
     }
 
-    /// Mean-pooled embedding of "column: sample"
     fn embed(&self, column: &str, sample: &str) -> Result<Vec<f32>> {
         let input = format!("{}: {}", column, sample);
         let tokens = self
@@ -113,7 +114,6 @@ impl VectorRouter {
         Ok(pooled.i(0)?.to_vec1::<f32>()?)
     }
 
-    /// Computes the average (centroid) vector across up to 8 representative samples in the batch
     fn batch_centroid(&self, column: &str, batch: &[&str]) -> Result<Vec<f32>> {
         let sample_slice = &batch[..batch.len().min(8)];
         let mut acc: Option<Vec<f32>> = None;
@@ -138,7 +138,6 @@ impl VectorRouter {
         Ok(centroid)
     }
 
-    /// Main 3-tier neurosymbolic routing pipeline for a quarantined batch
     pub fn route_batch(
         &mut self,
         column: &str,
@@ -153,7 +152,6 @@ impl VectorRouter {
 
         let batch_vec = self.batch_centroid(column, quarantine_batch)?;
 
-        // Tier 1: Fast-path match against known clusters for this column
         let best_match = self
             .clusters
             .iter()
@@ -164,7 +162,7 @@ impl VectorRouter {
         if let Some((cluster, sim)) = best_match {
             if sim >= self.similarity_threshold {
                 let report = validate_rule_on_batch(
-                    cluster.rule,
+                    &cluster.rule,
                     quarantine_batch,
                     clean_baseline,
                     &self.sandbox_config,
@@ -172,7 +170,7 @@ impl VectorRouter {
                 if report.passed {
                     return Ok(RoutingDecision::Tier1AutoRouted {
                         cluster_name: cluster.name.clone(),
-                        rule: cluster.rule,
+                        rule: cluster.rule.clone(),
                         similarity: sim,
                         report,
                     });
@@ -180,25 +178,24 @@ impl VectorRouter {
             }
         }
 
-        // Tier 2: Autonomous Sandbox Prober -> learn and persist new cluster
         if let Some(report) = probe_batch(quarantine_batch, clean_baseline, &self.sandbox_config) {
-            let cluster_name = format!("AutoLearned_{}_{:?}", column, report.rule);
+            let cluster_name = format!("AutoLearned_{}_{}", column, report.rule.short_name());
+            let learned_rule = report.rule.clone();
             self.clusters.push(KnownCluster {
                 name: cluster_name.clone(),
                 column: column.to_string(),
-                rule: report.rule,
+                rule: learned_rule.clone(),
                 centroid: batch_vec,
             });
             self.save_clusters()?;
 
             return Ok(RoutingDecision::Tier2SelfHealed {
                 cluster_name,
-                rule: report.rule,
+                rule: learned_rule,
                 report,
             });
         }
 
-        // Tier 3: Unrecoverable garbage -> keep isolated in .llq
         Ok(RoutingDecision::Tier3Quarantined {
             reason: "No deterministic coercion rule passed batch sandbox validation".to_string(),
         })

@@ -1,7 +1,7 @@
 use bytes::Bytes;
 use lattice_lake::catalog::{Catalog, KeySpec, SegmentEntry, SegmentKind};
 use lattice_lake::object_storage::build_object_store_from_env;
-use lattice_lake::sandbox::CoercionRule;
+use lattice_lake::sandbox::{CoercionRule, TargetType};
 use lattice_lake::storage::{PhysicalValue, ShreddedColumn};
 use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStore, PutPayload};
@@ -104,6 +104,17 @@ impl MicroBatchBuffer {
                                         .map(PhysicalValue::Int64)
                                         .unwrap_or(PhysicalValue::String(healed)),
                                     CoercionRule::ExtractIsoDate => PhysicalValue::String(healed),
+                                CoercionRule::RegexExtract { target_type, .. } => match target_type {
+                                    TargetType::Int64 => healed
+                                        .parse::<i64>()
+                                        .map(PhysicalValue::Int64)
+                                        .unwrap_or(PhysicalValue::String(healed)),
+                                    TargetType::Float64 => healed
+                                        .parse::<f64>()
+                                        .map(PhysicalValue::Float64)
+                                        .unwrap_or(PhysicalValue::String(healed)),
+                                    TargetType::Utf8 => PhysicalValue::String(healed),
+                                },
                                 }
                             } else {
                                 metrics.total_quarantined += 1;
