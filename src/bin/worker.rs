@@ -1,18 +1,18 @@
 use bytes::Bytes;
+use lattice_lake::catalog::{Catalog, KeySpec, SegmentEntry, SegmentKind};
 use lattice_lake::sandbox::CoercionRule;
+use lattice_lake::storage::{PhysicalValue, ShreddedColumn};
 use object_store::local::LocalFileSystem;
 use object_store::path::Path;
 use object_store::ObjectStore;
 use rdkafka::config::ClientConfig;
-use rdkafka::consumer::{Consumer, StreamConsumer};
+use rdkafka::consumer::{CommitMode, Consumer, StreamConsumer};
 use rdkafka::producer::{FutureProducer, FutureRecord};
 use rdkafka::Message;
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
-use sysinfo::System;
 use tokio::time::Instant as TokioInstant;
 
 #[derive(Debug)]
@@ -44,23 +44,6 @@ impl WorkerMetrics {
         self.total_coerced = 0;
         self.total_quarantined = 0;
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub enum PhysicalValue {
-    Int64(i64),
-    Float64(f64),
-    String(String),
-    Boolean(bool),
-    Null,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ShreddedColumn {
-    pub sid: i32,
-    pub values: Vec<PhysicalValue>,
-    pub definition_levels: Vec<u8>,
-    pub repetition_levels: Vec<u8>,
 }
 
 pub struct MicroBatchBuffer {
@@ -116,7 +99,8 @@ impl MicroBatchBuffer {
                             if let Some(healed) = rule.apply(s) {
                                 metrics.total_coerced += 1;
                                 match rule {
-                                    CoercionRule::StripCurrencyToInt | CoercionRule::ExtractLeadingInt => healed
+                                    CoercionRule::StripCurrencyToInt
+                                    | CoercionRule::ExtractLeadingInt => healed
                                         .parse::<i64>()
                                         .map(PhysicalValue::Int64)
                                         .unwrap_or(PhysicalValue::String(healed)),
@@ -197,16 +181,18 @@ impl MicroBatchBuffer {
 
 #[tokio::main]
 async fn main() {
-    let _sys = System::new_all();
-    let pid = sysinfo::Pid::from_u32(std::process::id());
+    let pid = std::process::id();
     let storage_path = std::env::current_dir().unwrap().join("lakehouse_storage");
     std::fs::create_dir_all(&storage_path).unwrap();
     let s3_mock = Arc::new(LocalFileSystem::new_with_prefix(&storage_path).unwrap());
 
+    let catalog = Catalog::open(&storage_path, KeySpec::Single("id".to_string()))
+        .expect("Failed to open catalog");
+
     let consumer: StreamConsumer = ClientConfig::new()
-        .set("group.id", format!("worker_{}", pid.as_u32()))
+        .set("group.id", "lattice_worker_v2")
         .set("bootstrap.servers", "127.0.0.1:19092")
-        .set("enable.auto.commit", "true")
+        .set("enable.auto.commit", "false")
         .set("auto.offset.reset", "earliest")
         .create()
         .unwrap();
@@ -215,12 +201,19 @@ async fn main() {
         .create()
         .unwrap();
     consumer.subscribe(&["json_stream_1"]).unwrap();
-    println!("🚀 Worker {} Booted: Pressure Valve Active...", pid.as_u32());
+
+    let boot_snap = catalog.load_latest().expect("Failed to load manifest");
+    println!(
+        "🚀 Worker (pid {}) Booted at Epoch {}: Catalog-Fenced Pressure Valve Active...",
+        pid, boot_snap.epoch
+    );
 
     let mut buffer = MicroBatchBuffer::new();
     let mut metrics = WorkerMetrics::new();
-    let mut current_global_schema: HashMap<String, i32> = HashMap::new();
-    let mut current_rules: HashMap<String, CoercionRule> = HashMap::new();
+    let mut current_global_schema: HashMap<String, i32> = boot_snap.schema;
+    let mut current_rules: HashMap<String, CoercionRule> = boot_snap.active_rules();
+    let mut batch_rule_epoch: u64 = boot_snap.epoch;
+    let mut last_ts: i64 = 0;
 
     let mut batch_timer = TokioInstant::now();
 
@@ -228,17 +221,12 @@ async fn main() {
         if let Ok(m) = consumer.recv().await {
             if let Some(payload) = m.payload() {
                 if let Ok(parsed_value) = serde_json::from_slice::<Value>(payload) {
-                    // Hot-reload latest schema & Reconciler-promoted coercion rules per batch
+                    // Hot-reload latest fenced schema & active rules from Catalog per batch
                     if buffer.current_record_index == 0 {
-                        if let Ok(data) =
-                            std::fs::read_to_string(storage_path.join("global_schema.json"))
-                        {
-                            current_global_schema = serde_json::from_str(&data).unwrap_or_default();
-                        }
-                        if let Ok(rules_data) =
-                            std::fs::read_to_string(storage_path.join("coercion_rules.json"))
-                        {
-                            current_rules = serde_json::from_str(&rules_data).unwrap_or_default();
+                        if let Ok(snap) = catalog.load_latest() {
+                            batch_rule_epoch = snap.epoch;
+                            current_global_schema = snap.schema;
+                            current_rules = snap.active_rules();
                         }
                     }
 
@@ -258,13 +246,21 @@ async fn main() {
 
                     let elapsed_ms = batch_timer.elapsed().as_millis();
                     if buffer.current_record_index >= 1000 || elapsed_ms >= 100 {
-                        let timestamp = chrono::Utc::now().timestamp_millis();
+                        let now_ms = chrono::Utc::now().timestamp_millis();
+                        let timestamp = if now_ms <= last_ts { last_ts + 1 } else { now_ms };
+                        last_ts = timestamp;
+
                         let lls_name = format!("segment_{}.lls", timestamp);
                         let llq_name = format!("segment_{}.llq", timestamp);
+                        let has_quarantine = !buffer.quarantine_log.is_empty();
+                        let row_count = metrics.total_events_shredded;
+                        let quarantine_count = buffer.quarantine_log.len();
+                        let partition = m.partition();
+                        let offset_end = m.offset();
 
                         let commit_start = Instant::now();
 
-                        // 1. Write main shredded segment
+                        // 1. Write main shredded segment to storage
                         let shredded_json = serde_json::to_string(&buffer.columns).unwrap();
                         s3_mock
                             .put(
@@ -274,9 +270,9 @@ async fn main() {
                             .await
                             .unwrap();
 
-                        // 2. Write quarantine segment & notify Reconciler on 'llq_quarantine'
+                        // 2. Write quarantine segment if any records drifted
                         let mut quarantine_indicator = "";
-                        if !buffer.quarantine_log.is_empty() {
+                        if has_quarantine {
                             let llq_json =
                                 serde_json::to_string_pretty(&buffer.quarantine_log).unwrap();
                             s3_mock
@@ -286,18 +282,52 @@ async fn main() {
                                 )
                                 .await
                                 .unwrap();
+                            quarantine_indicator = " | 🚨 Registered & Published .llq";
+                        }
+
+                        // 3. Atomic Catalog CAS commit BEFORE advancing Kafka offset
+                        let committed_snap = catalog
+                            .commit_with_retry(16, |s| {
+                                s.register_segment(SegmentEntry {
+                                    segment_id: lls_name.clone(),
+                                    kind: SegmentKind::HotLls,
+                                    row_count,
+                                    min_epoch_rules: batch_rule_epoch,
+                                    kafka_partition: Some(partition),
+                                    kafka_offset_end: Some(offset_end),
+                                    created_at_ms: timestamp,
+                                });
+                                if has_quarantine {
+                                    s.register_segment(SegmentEntry {
+                                        segment_id: llq_name.clone(),
+                                        kind: SegmentKind::Quarantine,
+                                        row_count: quarantine_count,
+                                        min_epoch_rules: batch_rule_epoch,
+                                        kafka_partition: Some(partition),
+                                        kafka_offset_end: Some(offset_end),
+                                        created_at_ms: timestamp,
+                                    });
+                                }
+                                Ok(())
+                            })
+                            .expect("Failed to commit worker batch to catalog");
+
+                        // 4. Commit Kafka offset ONLY after durable catalog visibility
+                        consumer
+                            .commit_message(&m, CommitMode::Sync)
+                            .expect("Failed to commit Kafka offset");
+
+                        // 5. Notify Reconciler
+                        if has_quarantine {
                             let _ = producer
                                 .send(
-                                    FutureRecord::to("lls_commits")
+                                    FutureRecord::to("llq_quarantine")
                                         .payload(&llq_name)
                                         .key("quarantine"),
                                     std::time::Duration::from_secs(0),
                                 )
                                 .await;
-                            quarantine_indicator = " | 🚨 Wrote & Published .llq";
                         }
-
-                        metrics.total_commit_time_us += commit_start.elapsed().as_micros();
                         let _ = producer
                             .send(
                                 FutureRecord::to("lls_commits")
@@ -307,8 +337,12 @@ async fn main() {
                             )
                             .await;
 
+                        metrics.total_commit_time_us += commit_start.elapsed().as_micros();
+
                         println!(
-                            "📊 BATCH: {} rows ({} coerced, {} quarantined) | {} µs shred | 💾 {}{}",
+                            "📊 [Epoch {} | rules@{}] BATCH: {} rows ({} coerced, {} quarantined) | {} µs shred | 💾 {}{}",
+                            committed_snap.epoch,
+                            batch_rule_epoch,
                             metrics.total_events_shredded,
                             metrics.total_coerced,
                             metrics.total_quarantined,

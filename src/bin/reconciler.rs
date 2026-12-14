@@ -1,31 +1,15 @@
+use lattice_lake::catalog::{Catalog, KeySpec, SegmentEntry, SegmentKind};
 use lattice_lake::router::{RoutingDecision, VectorRouter};
 use lattice_lake::sandbox::{validate_rule_on_batch, CoercionRule, SandboxConfig};
+use lattice_lake::storage::{PhysicalValue, ShreddedColumn};
 use rdkafka::config::ClientConfig;
-use rdkafka::consumer::{Consumer, StreamConsumer};
+use rdkafka::consumer::{CommitMode, Consumer, StreamConsumer};
 use rdkafka::Message;
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use std::time::Instant;
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-enum PhysicalValue {
-    Int64(i64),
-    Float64(f64),
-    String(String),
-    Boolean(bool),
-    Null,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct ShreddedColumn {
-    sid: i32,
-    values: Vec<PhysicalValue>,
-    definition_levels: Vec<u8>,
-    repetition_levels: Vec<u8>,
-}
 
 fn parse_llq_columns(raw: &str) -> HashMap<String, Vec<String>> {
     let mut columns: HashMap<String, Vec<String>> = HashMap::new();
@@ -85,38 +69,23 @@ fn parse_llq_columns(raw: &str) -> HashMap<String, Vec<String>> {
     columns
 }
 
-fn load_coercion_rules(path: &Path) -> HashMap<String, CoercionRule> {
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
-}
-
-fn load_global_schema(path: &Path) -> HashMap<String, i32> {
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
-}
-
 fn coerce_to_physical(rule: CoercionRule, raw: &str) -> Option<PhysicalValue> {
     let healed = rule.apply(raw)?;
     match rule {
-        CoercionRule::StripCurrencyToInt | CoercionRule::ExtractLeadingInt => healed
-            .parse::<i64>()
-            .ok()
-            .map(PhysicalValue::Int64),
+        CoercionRule::StripCurrencyToInt | CoercionRule::ExtractLeadingInt => {
+            healed.parse::<i64>().ok().map(PhysicalValue::Int64)
+        }
         CoercionRule::ExtractIsoDate => Some(PhysicalValue::String(healed)),
     }
 }
 
-/// Heals quarantined columns with their promoted rules and writes a clean backfill .lls segment.
-/// Returns (healed_row_count, unhealed_row_count, backfill_filename).
+/// Heals quarantined columns and writes a clean backfill_*.lls segment.
+/// Returns (healed_row_count, unhealed_row_count, Some((filename, timestamp_ms))).
 fn backfill_llq_segment(
     storage_path: &Path,
     healed_inputs: &[(String, CoercionRule, Vec<String>)],
     global_schema: &HashMap<String, i32>,
-) -> (usize, usize, Option<String>) {
+) -> (usize, usize, Option<(String, i64)>) {
     let mut columns: HashMap<String, ShreddedColumn> = HashMap::new();
     let mut healed_count = 0usize;
     let mut unhealed_count = 0usize;
@@ -161,43 +130,44 @@ fn backfill_llq_segment(
     let json = serde_json::to_string(&columns).unwrap();
     fs::write(&backfill_path, json).unwrap();
 
-    (healed_count, unhealed_count, Some(backfill_name))
+    (healed_count, unhealed_count, Some((backfill_name, ts)))
 }
 
 #[tokio::main]
 async fn main() {
-    println!("⚖️ Event-Driven Neurosymbolic Reconciler Booting...");
+    println!("⚖️ Event-Driven Neurosymbolic Reconciler Booting (Catalog-Fenced)...");
     let storage_path = std::env::current_dir().unwrap().join("lakehouse_storage");
     fs::create_dir_all(&storage_path).unwrap();
 
+    let catalog = Catalog::open(&storage_path, KeySpec::Single("id".to_string()))
+        .expect("Failed to open catalog");
     let cluster_store = storage_path.join("lattice_clusters.json");
-    let rules_file = storage_path.join("coercion_rules.json");
-    let schema_file = storage_path.join("global_schema.json");
 
-    let mut router = VectorRouter::new(&cluster_store, 0.92)
-        .expect("Failed to initialize VectorRouter");
-    let mut active_rules = load_coercion_rules(&rules_file);
-    let mut global_schema = load_global_schema(&schema_file);
-    let mut next_global_sid = global_schema.values().copied().max().unwrap_or(0) + 1;
-    let mut epoch = 1;
+    let mut router =
+        VectorRouter::new(&cluster_store, 0.92).expect("Failed to initialize VectorRouter");
 
+    let boot_snap = catalog.load_latest().expect("Failed to load manifest");
     println!(
-        "🧠 VectorRouter ready ({} persisted clusters, {} active rules, {} schema paths).",
+        "🧠 Ready at Epoch {} ({} persisted clusters, {} active rules, {} schema paths).",
+        boot_snap.epoch,
         router.cluster_count(),
-        active_rules.len(),
-        global_schema.len()
+        boot_snap.active_rules().len(),
+        boot_snap.schema.len()
     );
 
     let consumer: StreamConsumer = ClientConfig::new()
-        .set("group.id", "reconciler_group")
+        .set("group.id", "reconciler_group_v2")
         .set("bootstrap.servers", "127.0.0.1:19092")
+        .set("enable.auto.commit", "false")
         .set("auto.offset.reset", "earliest")
         .set("topic.metadata.refresh.interval.ms", "1000")
         .create()
         .unwrap();
 
-    consumer.subscribe(&["lls_commits", "llq_quarantine"]).unwrap();
-    println!("📡 Listening to 'lls_commits' and 'llq_quarantine'...");
+    consumer
+        .subscribe(&["lls_commits", "llq_quarantine"])
+        .unwrap();
+    println!("📡 Listening to 'lls_commits' and 'llq_quarantine' (manual offset commits)...");
 
     loop {
         if let Ok(m) = consumer.recv().await {
@@ -206,17 +176,21 @@ async fn main() {
                     let file_name = file_name.trim();
                     let file_path = storage_path.join(file_name);
 
-                    // --- PATH A: Quarantine File (.llq) -> Self-Heal + Backfill ---
+                    // --- PATH A: Quarantine File (.llq) -> Self-Heal + Atomic Catalog Backfill ---
                     if file_name.ends_with(".llq") {
                         if !file_path.exists() {
-                            // Already healed & renamed on an earlier pass
+                            let _ = consumer.commit_message(&m, CommitMode::Sync);
                             continue;
                         }
 
                         if let Ok(raw) = fs::read_to_string(&file_path) {
                             let heal_start = Instant::now();
+                            let latest = catalog.load_latest().expect("Failed to load manifest");
+                            let active_rules = latest.active_rules();
                             let column_batches = parse_llq_columns(&raw);
-                            let mut rules_changed = 0;
+
+                            let mut new_rule_promotions: Vec<(String, CoercionRule, f64)> =
+                                Vec::new();
                             let mut healed_inputs: Vec<(String, CoercionRule, Vec<String>)> =
                                 Vec::new();
                             let mut had_tier3 = false;
@@ -224,7 +198,7 @@ async fn main() {
                             for (col, values) in column_batches {
                                 let refs: Vec<&str> = values.iter().map(|s| s.as_str()).collect();
 
-                                // Tier 0: Validate active rule directly before paying for BERT inference
+                                // Tier 0: Zero-ML fast-path using catalog active rules
                                 if let Some(&existing_rule) = active_rules.get(&col) {
                                     let report = validate_rule_on_batch(
                                         existing_rule,
@@ -235,7 +209,7 @@ async fn main() {
                                     if report.passed {
                                         println!(
                                             "⚡ [Epoch {}] TIER 0 Fast-Path '{}' ({:.1}% pass) -> {:?} [Zero ML]",
-                                            epoch,
+                                            latest.epoch,
                                             col,
                                             report.success_rate * 100.0,
                                             existing_rule
@@ -255,7 +229,7 @@ async fn main() {
                                         let is_new = active_rules.get(&col) != Some(&rule);
                                         println!(
                                             "⚡ [Epoch {}] TIER 1 Auto-Routed '{}' via '{}' ({:.2}%) -> {:?}{}",
-                                            epoch,
+                                            latest.epoch,
                                             col,
                                             cluster_name,
                                             similarity * 100.0,
@@ -263,8 +237,11 @@ async fn main() {
                                             if is_new { " [NEW RULE]" } else { " [Rule Active]" }
                                         );
                                         if is_new {
-                                            active_rules.insert(col.clone(), rule);
-                                            rules_changed += 1;
+                                            new_rule_promotions.push((
+                                                col.clone(),
+                                                rule,
+                                                similarity as f64,
+                                            ));
                                         }
                                         healed_inputs.push((col, rule, values));
                                     }
@@ -276,22 +253,25 @@ async fn main() {
                                         let is_new = active_rules.get(&col) != Some(&rule);
                                         println!(
                                             "✅ [Epoch {}] TIER 2 Self-Healed '{}' ({:.1}% pass) -> {:?} [Learned '{}']",
-                                            epoch,
+                                            latest.epoch,
                                             col,
                                             report.success_rate * 100.0,
                                             rule,
                                             cluster_name
                                         );
                                         if is_new {
-                                            active_rules.insert(col.clone(), rule);
-                                            rules_changed += 1;
+                                            new_rule_promotions.push((
+                                                col.clone(),
+                                                rule,
+                                                report.success_rate as f64,
+                                            ));
                                         }
                                         healed_inputs.push((col, rule, values));
                                     }
                                     Ok(RoutingDecision::Tier3Quarantined { reason }) => {
                                         println!(
                                             "🛑 [Epoch {}] TIER 3 Quarantined '{}': {}",
-                                            epoch, col, reason
+                                            latest.epoch, col, reason
                                         );
                                         had_tier3 = true;
                                     }
@@ -302,35 +282,62 @@ async fn main() {
                                 }
                             }
 
-                            // 1. Idempotent Epoch Promotion
-                            if rules_changed > 0 {
-                                fs::write(
-                                    &rules_file,
-                                    serde_json::to_string_pretty(&active_rules).unwrap(),
-                                )
-                                .unwrap();
-                                println!(
-                                    "💾 Epoch {} advanced! Promoted {} new rule(s) from {}",
-                                    epoch, rules_changed, file_name
-                                );
-                                epoch += 1;
-                            }
+                            // 1. Write backfill .lls file to disk BEFORE catalog commit
+                            let (healed_n, unhealed_n, backfill_meta) = if !healed_inputs.is_empty()
+                            {
+                                backfill_llq_segment(&storage_path, &healed_inputs, &latest.schema)
+                            } else {
+                                (0, 0, None)
+                            };
 
-                            // 2. Backfill quarantined rows into a clean .lls segment
-                            if !healed_inputs.is_empty() {
-                                let (healed_n, unhealed_n, backfill_file) =
-                                    backfill_llq_segment(&storage_path, &healed_inputs, &global_schema);
-                                if let Some(bf_name) = backfill_file {
+                            // 2. Atomically promote rules + register backfill + retire .llq in one CAS epoch
+                            if !new_rule_promotions.is_empty() || backfill_meta.is_some() {
+                                let fully_healed =
+                                    !had_tier3 && unhealed_n == 0 && backfill_meta.is_some();
+                                let new_snap = catalog
+                                    .commit_with_retry(16, |s| {
+                                        for (col, rule, pass_rate) in &new_rule_promotions {
+                                            s.promote_rule(
+                                                col.clone(),
+                                                *rule,
+                                                file_name.to_string(),
+                                                *pass_rate,
+                                            );
+                                        }
+                                        if let Some((bf_name, ts)) = &backfill_meta {
+                                            s.register_segment(SegmentEntry {
+                                                segment_id: bf_name.clone(),
+                                                kind: SegmentKind::BackfillLls,
+                                                row_count: healed_n,
+                                                min_epoch_rules: s.epoch,
+                                                kafka_partition: Some(m.partition()),
+                                                kafka_offset_end: Some(m.offset()),
+                                                created_at_ms: *ts,
+                                            });
+                                        }
+                                        if fully_healed {
+                                            s.active_segments
+                                                .retain(|seg| seg.segment_id != file_name);
+                                            let llq_owned = file_name.to_string();
+                                            if !s.retired_segments.contains(&llq_owned) {
+                                                s.retired_segments.push(llq_owned);
+                                            }
+                                        }
+                                        Ok(())
+                                    })
+                                    .expect("Failed to commit reconciler manifest");
+
+                                if let Some((bf_name, _)) = &backfill_meta {
                                     println!(
-                                        "♻️  BACKFILL: Recovered {} row(s) from {} -> {} ({} unrecoverable) in {:.2} ms",
+                                        "♻️  [Epoch {}] BACKFILL: {} row(s) {} -> {} ({} unrecoverable) in {:.2} ms",
+                                        new_snap.epoch,
                                         healed_n,
                                         file_name,
                                         bf_name,
                                         unhealed_n,
                                         heal_start.elapsed().as_secs_f64() * 1000.0
                                     );
-                                    // Mark .llq as healed if no Tier 3 columns remain
-                                    if !had_tier3 && unhealed_n == 0 {
+                                    if fully_healed {
                                         let healed_path =
                                             storage_path.join(format!("{}.healed", file_name));
                                         let _ = fs::rename(&file_path, healed_path);
@@ -338,36 +345,51 @@ async fn main() {
                                 }
                             }
                         }
+
+                        // 3. Commit Kafka offset ONLY after durable catalog visibility
+                        let _ = consumer.commit_message(&m, CommitMode::Sync);
                         continue;
                     }
 
-                    // --- PATH B: Standard Commit File -> Global Schema Promotion ---
-                    let mut new_paths_discovered = 0;
+                    // --- PATH B: Standard Commit File -> Atomic Global Schema Promotion ---
                     if let Ok(data) = fs::read_to_string(&file_path) {
-                        if let Ok(json_map) = serde_json::from_str::<HashMap<String, Value>>(&data) {
-                            for (path, _) in json_map {
-                                if !global_schema.contains_key(&path) {
-                                    global_schema.insert(path.clone(), next_global_sid);
-                                    println!(
-                                        "✨ [Epoch {}] Promoted path: '{}' -> Global SID {}",
-                                        epoch, path, next_global_sid
-                                    );
-                                    next_global_sid += 1;
-                                    new_paths_discovered += 1;
-                                }
+                        if let Ok(json_map) = serde_json::from_str::<HashMap<String, Value>>(&data)
+                        {
+                            let latest = catalog.load_latest().expect("Failed to load manifest");
+                            let missing_paths: Vec<String> = json_map
+                                .keys()
+                                .filter(|k| !latest.schema.contains_key(*k))
+                                .cloned()
+                                .collect();
+
+                            if !missing_paths.is_empty() {
+                                let new_snap = catalog
+                                    .commit_with_retry(16, |s| {
+                                        let mut next_sid =
+                                            s.schema.values().copied().max().unwrap_or(0) + 1;
+                                        for path in &missing_paths {
+                                            if !s.schema.contains_key(path) {
+                                                s.schema.insert(path.clone(), next_sid);
+                                                println!(
+                                                    "✨ [Epoch {}] Promoted path: '{}' -> Global SID {}",
+                                                    s.epoch, path, next_sid
+                                                );
+                                                next_sid += 1;
+                                            }
+                                        }
+                                        Ok(())
+                                    })
+                                    .expect("Failed to commit schema promotion");
+
+                                println!(
+                                    "💾 Schema Epoch {} committed! Triggered by {}",
+                                    new_snap.epoch, file_name
+                                );
                             }
                         }
                     }
 
-                    if new_paths_discovered > 0 {
-                        fs::write(
-                            &schema_file,
-                            serde_json::to_string_pretty(&global_schema).unwrap(),
-                        )
-                        .unwrap();
-                        println!("💾 Epoch {} advanced! Triggered by {}", epoch, file_name);
-                        epoch += 1;
-                    }
+                    let _ = consumer.commit_message(&m, CommitMode::Sync);
                 }
             }
         }
