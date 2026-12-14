@@ -24,6 +24,10 @@ name = "compactor"
 path = "src/bin/compactor.rs"
 
 [[bin]]
+name = "gc"
+path = "src/bin/gc.rs"
+
+[[bin]]
 name = "test_embedder"
 path = "src/bin/test_embedder.rs"
 
