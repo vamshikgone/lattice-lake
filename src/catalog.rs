@@ -1,5 +1,8 @@
 use crate::observability::metrics;
 use crate::sandbox::CoercionRule;
+use crate::schema::{
+    CompatibilityMode, FieldType, SchemaDefinition, SchemaField, SchemaViolation,
+};
 use bytes::Bytes;
 use futures::TryStreamExt;
 use object_store::path::Path as ObjectPath;
@@ -76,6 +79,10 @@ pub struct CatalogSnapshot {
     pub epoch: u64,
     pub key_spec: KeySpec,
     pub schema: HashMap<String, i32>,
+    #[serde(default)]
+    pub compatibility_mode: CompatibilityMode,
+    #[serde(default)]
+    pub schema_def: SchemaDefinition,
     pub rules: HashMap<String, RuleProvenance>,
     pub active_segments: Vec<SegmentEntry>,
     pub retired_segments: Vec<String>,
@@ -87,6 +94,8 @@ impl CatalogSnapshot {
             epoch: 0,
             key_spec,
             schema: HashMap::new(),
+            compatibility_mode: CompatibilityMode::default(),
+            schema_def: SchemaDefinition::empty(),
             rules: HashMap::new(),
             active_segments: Vec::new(),
             retired_segments: Vec::new(),
@@ -124,6 +133,67 @@ impl CatalogSnapshot {
         {
             self.active_segments.push(entry);
         }
+    }
+
+    /// Validates and applies a full `SchemaDefinition` evolution under `self.compatibility_mode`.
+    /// Preserves SIDs for existing columns, bumps `schema_def.version`, and syncs `self.schema`.
+    pub fn evolve_schema(
+        &mut self,
+        mut next: SchemaDefinition,
+    ) -> Result<bool, Vec<SchemaViolation>> {
+        self.schema_def
+            .check_compatibility(&next, self.compatibility_mode)?;
+
+        let mut next_sid = self
+            .schema_def
+            .next_sid()
+            .max(self.schema.values().copied().max().unwrap_or(0) + 1);
+
+        for field in &mut next.fields {
+            if let Some(existing) = self.schema_def.field(&field.name) {
+                field.sid = existing.sid;
+            } else if let Some(&sid) = self.schema.get(&field.name) {
+                field.sid = sid;
+            } else {
+                field.sid = next_sid;
+                next_sid += 1;
+            }
+        }
+
+        if next.fields == self.schema_def.fields {
+            return Ok(false);
+        }
+
+        next.version = self.schema_def.version + 1;
+        self.schema_def = next;
+        self.schema.clear();
+        for field in &self.schema_def.fields {
+            self.schema.insert(field.name.clone(), field.sid);
+        }
+        Ok(true)
+    }
+
+    /// Proposes adding or updating a single column under `self.compatibility_mode`.
+    pub fn propose_column(
+        &mut self,
+        name: String,
+        field_type: FieldType,
+        nullable: bool,
+    ) -> Result<bool, Vec<SchemaViolation>> {
+        let mut candidate = self.schema_def.clone();
+        if let Some(existing) = candidate.fields.iter_mut().find(|f| f.name == name) {
+            if existing.field_type == field_type && existing.nullable == nullable {
+                return Ok(false);
+            }
+            existing.field_type = field_type;
+            existing.nullable = nullable;
+        } else {
+            let sid = candidate.next_sid();
+            candidate
+                .fields
+                .push(SchemaField::new(name, field_type, nullable, sid));
+        }
+        self.evolve_schema(candidate)
     }
 
     /// Directly promotes a rule to Active (used for immediate promotion or manual override).
@@ -317,6 +387,7 @@ pub enum CatalogError {
     EpochConflict { expected: u64, current: u64 },
     EpochNotFound(u64),
     MaxRetriesExceeded(usize),
+    SchemaIncompatible(Vec<SchemaViolation>),
 }
 
 impl fmt::Display for CatalogError {
@@ -333,6 +404,10 @@ impl fmt::Display for CatalogError {
             CatalogError::MaxRetriesExceeded(n) => {
                 write!(f, "Catalog CAS commit failed after {} retries", n)
             }
+            CatalogError::SchemaIncompatible(violations) => {
+                let msgs: Vec<String> = violations.iter().map(|v| v.to_string()).collect();
+                write!(f, "Schema compatibility error: {}", msgs.join("; "))
+            }
         }
     }
 }
@@ -348,6 +423,12 @@ impl From<object_store::Error> for CatalogError {
 impl From<serde_json::Error> for CatalogError {
     fn from(e: serde_json::Error) -> Self {
         CatalogError::Serde(e)
+    }
+}
+
+impl From<Vec<SchemaViolation>> for CatalogError {
+    fn from(v: Vec<SchemaViolation>) -> Self {
+        CatalogError::SchemaIncompatible(v)
     }
 }
 
@@ -747,7 +828,6 @@ mod tests {
             Some(&CoercionRule::ExtractLeadingInt)
         );
 
-        // First observation below min_samples (20) -> stays Shadow
         let snap2 = catalog
             .commit(1, |s| {
                 assert_eq!(s.record_shadow_observation("id", 10, 10, 20, 0.95), None);
@@ -757,7 +837,6 @@ mod tests {
             .unwrap();
         assert_eq!(snap2.rules["id"].state, RuleState::Shadow);
 
-        // Second observation clears threshold -> promotes to Active
         let snap3 = catalog
             .commit(2, |s| {
                 assert_eq!(
@@ -795,7 +874,6 @@ mod tests {
             .await
             .unwrap();
 
-        // Live stream experiences 40% failures (exceeds 15% max_failure_rate) -> auto-rollback
         let snap2 = catalog
             .commit(1, |s| {
                 let rolled_back = s.record_live_observation("id", 20, 8, 10, 0.15);
@@ -812,5 +890,117 @@ mod tests {
             .as_deref()
             .unwrap_or_default()
             .contains("Auto-rollback on live regression"));
+    }
+
+    #[tokio::test]
+    async fn atomic_schema_evolution_preserves_historical_versions() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let catalog = Catalog::open(store, KeySpec::Single("id".to_string()))
+            .await
+            .unwrap();
+
+        let snap1 = catalog
+            .commit(0, |s| {
+                let initial = SchemaDefinition {
+                    version: 0,
+                    fields: vec![
+                        SchemaField::new("id", FieldType::Int64, false, 1),
+                        SchemaField::new("name", FieldType::Utf8, true, 2),
+                    ],
+                };
+                assert!(s.evolve_schema(initial)?);
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(snap1.schema_def.version, 1);
+        assert_eq!(snap1.schema.get("id"), Some(&1));
+        assert_eq!(snap1.schema.get("name"), Some(&2));
+
+        let snap2 = catalog
+            .commit(1, |s| {
+                assert!(s.propose_column(
+                    "created_at".to_string(),
+                    FieldType::TimestampUtc,
+                    true,
+                )?);
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(snap2.schema_def.version, 2);
+        assert_eq!(snap2.schema_def.fields.len(), 3);
+        assert_eq!(snap2.schema.get("created_at"), Some(&3));
+
+        // Time-travel to Epoch 1 still sees Schema v1 (2 fields)
+        let hist = catalog.load_epoch(1).await.unwrap();
+        assert_eq!(hist.schema_def.version, 1);
+        assert_eq!(hist.schema_def.fields.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn incompatible_schema_change_aborts_commit_without_advancing_epoch() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let catalog = Catalog::open(store, KeySpec::Single("id".to_string()))
+            .await
+            .unwrap();
+
+        catalog
+            .commit(0, |s| {
+                s.propose_column("id".to_string(), FieldType::Int64, false)?;
+                s.propose_column("name".to_string(), FieldType::Utf8, true)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        // Breaking change: id Int64 -> Utf8 under Backward mode must fail atomically
+        let err = catalog
+            .commit(1, |s| {
+                s.propose_column("id".to_string(), FieldType::Utf8, false)?;
+                Ok(())
+            })
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, CatalogError::SchemaIncompatible(_)));
+        assert_eq!(catalog.latest_epoch().await.unwrap(), Some(1));
+    }
+
+    #[tokio::test]
+    async fn propose_column_is_idempotent_for_unchanged_types() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let catalog = Catalog::open(store, KeySpec::Single("id".to_string()))
+            .await
+            .unwrap();
+
+        let snap1 = catalog
+            .commit(0, |s| {
+                assert!(s.propose_column(
+                    "amount".to_string(),
+                    FieldType::Decimal128 {
+                        precision: 12,
+                        scale: 2,
+                    },
+                    true,
+                )?);
+                // Re-proposing identical column is a no-op
+                assert!(!s.propose_column(
+                    "amount".to_string(),
+                    FieldType::Decimal128 {
+                        precision: 12,
+                        scale: 2,
+                    },
+                    true,
+                )?);
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(snap1.schema_def.version, 1);
+        assert_eq!(snap1.schema_def.fields.len(), 1);
     }
 }
