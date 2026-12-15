@@ -6,3 +6,4 @@ pub mod object_storage;
 pub mod gc;
 pub mod observability;
 pub mod dlq;
+pub mod schema;
