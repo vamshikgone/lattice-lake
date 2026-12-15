@@ -57,3 +57,9 @@ hf-hub = "0.4.1"
 tokenizers = "0.15.2"
 anyhow = "1.0"
 regex = "1"
+
+# --- Observability (Workstream 6) ---
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+prometheus = "0.13"
+uuid = { version = "1", features = ["v4"] }

@@ -1,3 +1,4 @@
+use crate::observability::metrics;
 use crate::sandbox::CoercionRule;
 use bytes::Bytes;
 use futures::TryStreamExt;
@@ -451,6 +452,7 @@ impl Catalog {
     {
         let current = self.latest_epoch().await?.unwrap_or(0);
         if current != expected_epoch {
+            metrics().catalog_conflicts_total.inc();
             return Err(CatalogError::EpochConflict {
                 expected: expected_epoch,
                 current,
@@ -472,8 +474,12 @@ impl Catalog {
             )
             .await
         {
-            Ok(_) => Ok(next),
+            Ok(_) => {
+                metrics().catalog_commits_total.inc();
+                Ok(next)
+            }
             Err(object_store::Error::AlreadyExists { .. }) => {
+                metrics().catalog_conflicts_total.inc();
                 let latest = self.latest_epoch().await?.unwrap_or(next.epoch);
                 Err(CatalogError::EpochConflict {
                     expected: expected_epoch,
