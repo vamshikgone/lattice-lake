@@ -1,0 +1,51 @@
+groups:
+  - name: lattice_lake_slos
+    rules:
+      - alert: LatticeQuarantineRateSpike
+        expr: |
+          sum(rate(lattice_quarantined_records_total[1m]))
+          / clamp_min(rate(lattice_events_shredded_total[1m]), 1) > 0.10
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "LatticeLake quarantine rate exceeded 10%"
+          description: "Quarantine ratio spiked above 10% of shredded events over the last 1m."
+
+      - alert: LatticeCompactionLagHigh
+        expr: lattice_compaction_pending_segments > 500
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "LatticeLake compaction lag above 500 segments"
+          description: "Pending uncompacted .lls segments: {{ $value }}."
+
+      - alert: LatticeRuleAutoRollback
+        expr: increase(lattice_rule_lifecycle_total{event="rolled_back"}[5m]) > 0
+        for: 0s
+        labels:
+          severity: critical
+        annotations:
+          summary: "Neurosymbolic coercion rule auto-rolled back"
+          description: "Rule on column {{ $labels.column }} regressed and was automatically rolled back."
+
+      - alert: LatticeCatalogConflictRateHigh
+        expr: |
+          rate(lattice_catalog_conflicts_total[1m])
+          / clamp_min(rate(lattice_catalog_commits_total[1m]), 1) > 0.25
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High catalog CAS conflict rate (>25%)"
+          description: "Optimistic concurrency conflicts are exceeding 25% of catalog commits."
+
+      - alert: LatticeDlqEventsDetected
+        expr: increase(lattice_dlq_events_total[5m]) > 0
+        for: 0s
+        labels:
+          severity: warning
+        annotations:
+          summary: "Unrecoverable events routed to LatticeLake DLQ"
+          description: "{{ $labels.source }} emitted unrecoverable records for column {{ $labels.column }}."

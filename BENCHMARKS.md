@@ -58,8 +58,22 @@
 | **3** | **Neurosymbolic Control Plane** | **Partial** | 4-tier cascade (Tier 0–3), sandbox safety invariants, rule provenance & non-destructive rollback in catalog | Extensible rule DSL/WASM (beyond 3 enums), HNSW vector index, shadow mode, automatic regression rollback, HITL approval |
 | **4** | **Storage & Compaction** | **Done (v1)** | Unified `ObjectStore` (`local` + S3/S3Mock), `dt=YYYY-MM-DD` partitioned Snappy Parquet, `--partition` pruning, `--epoch` time-travel, manifest-safe `gc` binary (`--retain-epochs`, `--dry-run`, `--prune-manifests`) | Out-of-core streaming compaction, multi-level LSM/delete vectors, Iceberg/Hudi metadata export |
 | **5** | **Scalability & Distribution** | **Not Started** | Single-process release binaries against 3-node Redpanda | Multi-worker partition scaling benchmarks, sharded reconcilers, distributed compaction |
-| **6** | **Observability & SLOs** | **Not Started** | Console logs & per-batch counters | Structured `tracing` JSON logs, Prometheus `/metrics`, OpenTelemetry traces, dead-letter topic |
+| **6** | **Observability & SLOs** | **Done (v1)** | Structured JSON `tracing`, W3C `trace_id` Kafka propagation, Prometheus `/metrics` (`:9101`/`:9102`), durable S3 + Kafka `llq_dlq` sink, `ops/prometheus.yml` + `ops/alerts.yml` | Full OTLP collector/Jaeger exporter & Grafana dashboard JSON |
 | **7** | **Testing & Validation** | **Partial** | 8 unit tests across `sandbox`, `catalog`, and `gc` + live Local & S3 E2E runs | Property-based tests (`proptest`), crash-kill chaos tests, DuckDB differential tests, 10x–100x load tests |
 | **8** | **Security & Multi-Tenancy** | **Not Started** | — | AuthN/AuthZ, encryption at rest/in transit, tenant isolation, retention policies |
 | **9** | **Deployment & Lifecycle** | **Partial** | `docker-compose.yml` for 3-node Redpanda + S3Mock | App Dockerfiles, externalized `config.toml`, GitHub Actions CI |
 | **10** | **Product & API Surface** | **Not Started** | CLI binaries | REST/gRPC control-plane API, JDBC/ODBC query endpoint, data steward UI |
+
+---
+
+## 5. Workstream 6 — Observability, Trace Correlation & DLQ Verification
+
+**Run Environment:** S3Mock (`http://127.0.0.1:9000/lattice-lake`), 3-node Redpanda (`json_stream_1`, `lls_commits`, `llq_quarantine`, `llq_dlq`), structured JSON `tracing` logs, Prometheus `/metrics` (`:9101` worker, `:9102` reconciler), and `ops/alerts.yml`.
+
+| Check | Endpoint / Artifact | Verified Result |
+| :--- | :--- | :--- |
+| **Worker Hot-Path & Poison-Pill DLQ** | `http://127.0.0.1:9101/metrics` | `events_shredded_total=5`, `quarantined_records_total{column="id",reason="type_mismatch"}=3`, `dlq_events_total{column="unknown",source="worker"}=1`, `compaction_pending_segments=1` |
+| **Reconciler Tier-3 & DLQ** | `http://127.0.0.1:9102/metrics` | `reconciler_tier_total{column="id",tier="tier3"}=1`, `dlq_events_total{column="id",source="reconciler"}=1`, `catalog_commits_total=1` |
+| **Durable S3 DLQ** | `s3://lattice-lake/dlq/dt=2026-12-15/` | `2` full-context JSON DLQ objects persisted (`worker` malformed JSON + `reconciler` Tier-3 batch) |
+| **Alerting & Scrape Config** | `ops/prometheus.yml`, `ops/alerts.yml` | 5 SLO alert rules (quarantine spike, compaction lag, auto-rollback, CAS conflict rate, DLQ events) |
+| **Unit Test Suite** | `cargo test --lib` | **15 passed, 0 failed** (including Prometheus exposition + DLQ ObjectStore persistence) |
