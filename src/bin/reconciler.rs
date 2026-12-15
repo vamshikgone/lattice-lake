@@ -1,6 +1,8 @@
 use bytes::Bytes;
 use lattice_lake::catalog::{Catalog, KeySpec, RuleState, SegmentEntry, SegmentKind};
+use lattice_lake::dlq::{emit_dlq_event, DlqEvent};
 use lattice_lake::object_storage::build_object_store_from_env;
+use lattice_lake::observability::{init_tracing, metrics, new_trace_id, spawn_metrics_server};
 use lattice_lake::router::{RoutingDecision, VectorRouter};
 use lattice_lake::sandbox::{validate_rule_on_batch, CoercionRule, SandboxConfig};
 use lattice_lake::storage::{PhysicalValue, ShreddedColumn};
@@ -8,6 +10,8 @@ use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStore, PutPayload};
 use rdkafka::config::ClientConfig;
 use rdkafka::consumer::{CommitMode, Consumer, StreamConsumer};
+use rdkafka::message::{BorrowedMessage, Headers};
+use rdkafka::producer::FutureProducer;
 use rdkafka::Message;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -19,6 +23,24 @@ const SHADOW_MIN_SAMPLES: usize = 10;
 const SHADOW_MIN_PASS_RATE: f64 = 0.95;
 const LIVE_ROLLBACK_MIN_SAMPLES: usize = 10;
 const LIVE_ROLLBACK_MAX_FAILURE_RATE: f64 = 0.15;
+
+fn extract_trace_id(m: &BorrowedMessage<'_>) -> String {
+    if let Some(headers) = m.headers() {
+        for idx in 0..headers.count() {
+            let h = headers.get(idx);
+            if h.key == "trace_id" {
+                if let Some(val) = h.value {
+                    if let Ok(s) = std::str::from_utf8(val) {
+                        if !s.is_empty() {
+                            return s.to_string();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    new_trace_id()
+}
 
 fn parse_llq_columns(raw: &str) -> HashMap<String, Vec<String>> {
     let mut columns: HashMap<String, Vec<String>> = HashMap::new();
@@ -85,10 +107,7 @@ fn coerce_to_physical(rule: &CoercionRule, raw: &str) -> Option<PhysicalValue> {
             healed.parse::<i64>().ok().map(PhysicalValue::Int64)
         }
         CoercionRule::ExtractIsoDate => Some(PhysicalValue::String(healed)),
-        CoercionRule::RegexExtract {
-            target_type,
-            ..
-        } => match target_type {
+        CoercionRule::RegexExtract { target_type, .. } => match target_type {
             lattice_lake::sandbox::TargetType::Int64 => {
                 healed.parse::<i64>().ok().map(PhysicalValue::Int64)
             }
@@ -162,7 +181,13 @@ async fn backfill_llq_segment(
 
 #[tokio::main]
 async fn main() {
-    println!("⚖️ Event-Driven Neurosymbolic Reconciler Booting (Shadow Mode + Auto-Rollback)...");
+    init_tracing("reconciler");
+    let metrics_port: u16 = std::env::var("LATTICE_METRICS_PORT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(9102);
+    let _metrics_handle = spawn_metrics_server(metrics_port);
+
     let (store, store_desc) =
         build_object_store_from_env().expect("Failed to initialize ObjectStore");
     let catalog = Catalog::open(Arc::clone(&store), KeySpec::Single("id".to_string()))
@@ -177,13 +202,14 @@ async fn main() {
         VectorRouter::new(&cluster_store, 0.92).expect("Failed to initialize VectorRouter");
 
     let boot_snap = catalog.load_latest().await.expect("Failed to load manifest");
-    println!(
-        "🧠 Ready at Epoch {} | Store: {} ({} clusters, {} active rules, {} shadow rules).",
-        boot_snap.epoch,
-        store_desc,
-        router.cluster_count(),
-        boot_snap.active_rules().len(),
-        boot_snap.shadow_rules().len()
+    tracing::info!(
+        epoch = boot_snap.epoch,
+        store = %store_desc,
+        clusters = router.cluster_count(),
+        active_rules = boot_snap.active_rules().len(),
+        shadow_rules = boot_snap.shadow_rules().len(),
+        metrics_port = metrics_port,
+        "reconciler booted"
     );
 
     let consumer: StreamConsumer = ClientConfig::new()
@@ -195,13 +221,18 @@ async fn main() {
         .create()
         .unwrap();
 
+    let dlq_producer: FutureProducer = ClientConfig::new()
+        .set("bootstrap.servers", "127.0.0.1:19092")
+        .create()
+        .unwrap();
+
     consumer
         .subscribe(&["lls_commits", "llq_quarantine"])
         .unwrap();
-    println!("📡 Listening to 'lls_commits' and 'llq_quarantine' (manual offset commits)...");
 
     loop {
         if let Ok(m) = consumer.recv().await {
+            let trace_id = extract_trace_id(&m);
             if let Some(payload) = m.payload() {
                 if let Ok(file_name) = std::str::from_utf8(payload) {
                     let file_name = file_name.trim();
@@ -242,9 +273,10 @@ async fn main() {
                             for (col, values) in column_batches {
                                 let refs: Vec<&str> = values.iter().map(|s| s.as_str()).collect();
                                 let batch_n = refs.len();
+                                let mut attempted: Vec<String> = Vec::new();
 
-                                // 1. If an Active rule exists, check for live regression or fast-path heal
                                 if let Some(existing_rule) = active_rules.get(&col) {
+                                    attempted.push(existing_rule.short_name());
                                     let report = validate_rule_on_batch(
                                         existing_rule,
                                         &refs,
@@ -260,20 +292,26 @@ async fn main() {
                                     }
 
                                     if report.passed {
-                                        println!(
-                                            "⚡ [Epoch {}] TIER 0 Fast-Path '{}' ({:.1}% pass) -> {} [Zero ML]",
-                                            latest.epoch,
-                                            col,
-                                            report.success_rate * 100.0,
-                                            existing_rule.short_name()
+                                        metrics()
+                                            .routing_tier_total
+                                            .with_label_values(&["tier0", col.as_str()])
+                                            .inc();
+                                        tracing::info!(
+                                            trace_id = %trace_id,
+                                            epoch = latest.epoch,
+                                            segment_id = file_name,
+                                            column = %col,
+                                            rule = %existing_rule.short_name(),
+                                            pass_rate = report.success_rate,
+                                            "tier0 fast-path healed"
                                         );
                                         healed_inputs.push((col, existing_rule.clone(), values));
                                         continue;
                                     }
                                 }
 
-                                // 2. Evaluate Shadow rule if one is currently under observation
                                 if let Some(shadow_rule) = shadow_rules.get(&col) {
+                                    attempted.push(shadow_rule.short_name());
                                     let s_report = validate_rule_on_batch(
                                         shadow_rule,
                                         &refs,
@@ -283,17 +321,17 @@ async fn main() {
                                     let s_ok =
                                         (s_report.success_rate * batch_n as f64).round() as usize;
                                     shadow_observations.push((col.clone(), batch_n, s_ok));
-                                    println!(
-                                        "🌒 [Epoch {}] SHADOW eval '{}' -> {} ({:.1}% pass across {} samples)",
-                                        latest.epoch,
-                                        col,
-                                        shadow_rule.short_name(),
-                                        s_report.success_rate * 100.0,
-                                        batch_n
+                                    tracing::info!(
+                                        trace_id = %trace_id,
+                                        epoch = latest.epoch,
+                                        column = %col,
+                                        rule = %shadow_rule.short_name(),
+                                        samples = batch_n,
+                                        pass_rate = s_report.success_rate,
+                                        "shadow rule evaluated"
                                     );
                                 }
 
-                                // 3. Route through Tier 1 / Tier 2 / Tier 3
                                 match router.route_batch(&col, &refs, &[]) {
                                     Ok(RoutingDecision::Tier1AutoRouted {
                                         cluster_name,
@@ -301,17 +339,22 @@ async fn main() {
                                         similarity,
                                         ..
                                     }) => {
+                                        metrics()
+                                            .routing_tier_total
+                                            .with_label_values(&["tier1", col.as_str()])
+                                            .inc();
                                         let is_regex =
                                             matches!(rule, CoercionRule::RegexExtract { .. });
                                         let already_tracked = active_rules.get(&col) == Some(&rule)
                                             || shadow_rules.get(&col) == Some(&rule);
-                                        println!(
-                                            "⚡ [Epoch {}] TIER 1 Auto-Routed '{}' via '{}' ({:.2}%) -> {}",
-                                            latest.epoch,
-                                            col,
-                                            cluster_name,
-                                            similarity * 100.0,
-                                            rule.short_name()
+                                        tracing::info!(
+                                            trace_id = %trace_id,
+                                            epoch = latest.epoch,
+                                            column = %col,
+                                            cluster = %cluster_name,
+                                            similarity = similarity,
+                                            rule = %rule.short_name(),
+                                            "tier1 auto-routed"
                                         );
                                         if !already_tracked {
                                             if is_regex {
@@ -339,15 +382,20 @@ async fn main() {
                                         rule,
                                         report,
                                     }) => {
+                                        metrics()
+                                            .routing_tier_total
+                                            .with_label_values(&["tier2", col.as_str()])
+                                            .inc();
                                         let is_regex =
                                             matches!(rule, CoercionRule::RegexExtract { .. });
-                                        println!(
-                                            "✅ [Epoch {}] TIER 2 Self-Healed '{}' ({:.1}% pass) -> {} [Learned '{}']",
-                                            latest.epoch,
-                                            col,
-                                            report.success_rate * 100.0,
-                                            rule.short_name(),
-                                            cluster_name
+                                        tracing::info!(
+                                            trace_id = %trace_id,
+                                            epoch = latest.epoch,
+                                            column = %col,
+                                            cluster = %cluster_name,
+                                            rule = %rule.short_name(),
+                                            pass_rate = report.success_rate,
+                                            "tier2 self-healed"
                                         );
                                         if is_regex {
                                             shadow_registrations.push((
@@ -366,15 +414,58 @@ async fn main() {
                                         }
                                     }
                                     Ok(RoutingDecision::Tier3Quarantined { reason }) => {
-                                        println!(
-                                            "🛑 [Epoch {}] TIER 3 Quarantined '{}': {}",
-                                            latest.epoch, col, reason
-                                        );
+                                        metrics()
+                                            .routing_tier_total
+                                            .with_label_values(&["tier3", col.as_str()])
+                                            .inc();
                                         had_tier3 = true;
+                                        let dlq_evt = DlqEvent {
+                                            trace_id: trace_id.clone(),
+                                            timestamp_ms: chrono::Utc::now().timestamp_millis(),
+                                            source: "reconciler".to_string(),
+                                            epoch: latest.epoch,
+                                            segment_id: Some(file_name.to_string()),
+                                            column: Some(col.clone()),
+                                            raw_payload: serde_json::to_string(&values)
+                                                .unwrap_or_default(),
+                                            error: reason,
+                                            attempted_rules: attempted,
+                                            kafka_partition: Some(m.partition()),
+                                            kafka_offset: Some(m.offset()),
+                                        };
+                                        let _ = emit_dlq_event(
+                                            &store,
+                                            Some(&dlq_producer),
+                                            &dlq_evt,
+                                        )
+                                        .await;
                                     }
                                     Err(e) => {
-                                        eprintln!("⚠️ Router error on '{}': {}", col, e);
+                                        metrics()
+                                            .routing_tier_total
+                                            .with_label_values(&["tier3", col.as_str()])
+                                            .inc();
                                         had_tier3 = true;
+                                        let dlq_evt = DlqEvent {
+                                            trace_id: trace_id.clone(),
+                                            timestamp_ms: chrono::Utc::now().timestamp_millis(),
+                                            source: "reconciler".to_string(),
+                                            epoch: latest.epoch,
+                                            segment_id: Some(file_name.to_string()),
+                                            column: Some(col.clone()),
+                                            raw_payload: serde_json::to_string(&values)
+                                                .unwrap_or_default(),
+                                            error: format!("RouterError: {}", e),
+                                            attempted_rules: attempted,
+                                            kafka_partition: Some(m.partition()),
+                                            kafka_offset: Some(m.offset()),
+                                        };
+                                        let _ = emit_dlq_event(
+                                            &store,
+                                            Some(&dlq_producer),
+                                            &dlq_evt,
+                                        )
+                                        .await;
                                     }
                                 }
                             }
@@ -405,17 +496,22 @@ async fn main() {
                                                 LIVE_ROLLBACK_MIN_SAMPLES,
                                                 LIVE_ROLLBACK_MAX_FAILURE_RATE,
                                             ) {
+                                                metrics()
+                                                    .rule_lifecycle_total
+                                                    .with_label_values(&["rolled_back", col.as_str()])
+                                                    .inc();
                                                 let reason = s
                                                     .rules
                                                     .get(col)
                                                     .and_then(|p| p.rollback_reason.clone())
                                                     .unwrap_or_default();
-                                                println!(
-                                                    "⏪ [Epoch {}] AUTO-ROLLBACK '{}' -> {:?}: {}",
-                                                    s.epoch,
-                                                    col,
-                                                    RuleState::RolledBack,
-                                                    reason
+                                                tracing::warn!(
+                                                    trace_id = %trace_id,
+                                                    epoch = s.epoch,
+                                                    column = %col,
+                                                    state = ?RuleState::RolledBack,
+                                                    reason = %reason,
+                                                    "rule auto-rolled back on live regression"
                                                 );
                                             }
                                         }
@@ -426,11 +522,19 @@ async fn main() {
                                                 file_name.to_string(),
                                                 *pass_rate,
                                             ) {
-                                                println!(
-                                                    "🌒 [Epoch {}] Registered SHADOW rule '{}' -> {}",
-                                                    s.epoch,
-                                                    col,
-                                                    rule.short_name()
+                                                metrics()
+                                                    .rule_lifecycle_total
+                                                    .with_label_values(&[
+                                                        "shadow_registered",
+                                                        col.as_str(),
+                                                    ])
+                                                    .inc();
+                                                tracing::info!(
+                                                    trace_id = %trace_id,
+                                                    epoch = s.epoch,
+                                                    column = %col,
+                                                    rule = %rule.short_name(),
+                                                    "shadow rule registered"
                                                 );
                                             }
                                         }
@@ -442,25 +546,32 @@ async fn main() {
                                                 SHADOW_MIN_SAMPLES,
                                                 SHADOW_MIN_PASS_RATE,
                                             ) {
-                                                println!(
-                                                    "🌗 [Epoch {}] Shadow transition for '{}': {}",
-                                                    s.epoch,
-                                                    col,
-                                                    if promoted {
-                                                        "PROMOTED -> Active"
-                                                    } else {
-                                                        "REJECTED -> RolledBack"
-                                                    }
+                                                let evt = if promoted { "promoted" } else { "rolled_back" };
+                                                metrics()
+                                                    .rule_lifecycle_total
+                                                    .with_label_values(&[evt, col.as_str()])
+                                                    .inc();
+                                                tracing::info!(
+                                                    trace_id = %trace_id,
+                                                    epoch = s.epoch,
+                                                    column = %col,
+                                                    transition = evt,
+                                                    "shadow rule state transitioned"
                                                 );
                                             }
                                         }
                                         for (col, rule, pass_rate) in &direct_promotions {
-                                            s.promote_rule(
+                                            if s.promote_rule(
                                                 col.clone(),
                                                 rule.clone(),
                                                 file_name.to_string(),
                                                 *pass_rate,
-                                            );
+                                            ) {
+                                                metrics()
+                                                    .rule_lifecycle_total
+                                                    .with_label_values(&["promoted", col.as_str()])
+                                                    .inc();
+                                            }
                                         }
                                         if let Some((bf_name, ts, part_key)) = &backfill_meta {
                                             s.register_segment(SegmentEntry {
@@ -487,15 +598,19 @@ async fn main() {
                                     .await
                                     .expect("Failed to commit reconciler manifest");
 
+                                let heal_ms = heal_start.elapsed().as_secs_f64() * 1000.0;
+                                metrics().embedding_latency_ms.observe(heal_ms);
+
                                 if let Some((bf_name, _, _)) = &backfill_meta {
-                                    println!(
-                                        "♻️  [Epoch {}] BACKFILL: {} row(s) {} -> {} ({} unrecoverable) in {:.2} ms",
-                                        new_snap.epoch,
-                                        healed_n,
-                                        file_name,
-                                        bf_name,
-                                        unhealed_n,
-                                        heal_start.elapsed().as_secs_f64() * 1000.0
+                                    tracing::info!(
+                                        trace_id = %trace_id,
+                                        epoch = new_snap.epoch,
+                                        source_llq = file_name,
+                                        backfill_segment = %bf_name,
+                                        healed_rows = healed_n,
+                                        unrecoverable_rows = unhealed_n,
+                                        latency_ms = heal_ms,
+                                        "quarantine backfill committed"
                                     );
                                 }
                             }
@@ -526,10 +641,6 @@ async fn main() {
                                             for path in &missing_paths {
                                                 if !s.schema.contains_key(path) {
                                                     s.schema.insert(path.clone(), next_sid);
-                                                    println!(
-                                                        "✨ [Epoch {}] Promoted path: '{}' -> Global SID {}",
-                                                        s.epoch, path, next_sid
-                                                    );
                                                     next_sid += 1;
                                                 }
                                             }
@@ -538,9 +649,12 @@ async fn main() {
                                         .await
                                         .expect("Failed to commit schema promotion");
 
-                                    println!(
-                                        "💾 Schema Epoch {} committed! Triggered by {}",
-                                        new_snap.epoch, file_name
+                                    tracing::info!(
+                                        trace_id = %trace_id,
+                                        epoch = new_snap.epoch,
+                                        segment_id = file_name,
+                                        promoted_paths = missing_paths.len(),
+                                        "schema paths promoted"
                                     );
                                 }
                             }

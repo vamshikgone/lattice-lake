@@ -9,6 +9,7 @@ use datafusion::datasource::MemTable;
 use datafusion::prelude::*;
 use lattice_lake::catalog::{Catalog, KeySpec, SegmentEntry, SegmentKind};
 use lattice_lake::object_storage::build_object_store_from_env;
+use lattice_lake::observability::{init_tracing, metrics, new_trace_id};
 use lattice_lake::storage::{columns_to_record_batch, infer_unified_schema, ShreddedColumn};
 use object_store::path::Path as ObjectPath;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
@@ -37,7 +38,8 @@ fn align_batch_to_schema(
 
 #[tokio::main]
 async fn main() -> datafusion::error::Result<()> {
-    println!("🔍 Booting LatticeLake DataFusion SQL Engine (ObjectStore + Partition Pruning)...");
+    init_tracing("query_engine");
+    let trace_id = new_trace_id();
     let start = Instant::now();
     let (store, store_desc) =
         build_object_store_from_env().expect("Failed to initialize ObjectStore");
@@ -107,6 +109,8 @@ async fn main() -> datafusion::error::Result<()> {
         return Ok(());
     }
 
+    metrics().query_segments_pruned_total.inc_by(pruned_count as u64);
+    metrics().query_segments_scanned_total.inc_by((parquet_segs.len() + lls_segs.len()) as u64);
     let mut raw_batches: Vec<RecordBatch> = Vec::new();
     let mut schemas: Vec<Schema> = Vec::new();
 
@@ -161,6 +165,9 @@ async fn main() -> datafusion::error::Result<()> {
     let mem_table = MemTable::try_new(unified_schema.clone(), vec![aligned_batches])?;
     ctx.register_table("lattice_lake", Arc::new(mem_table))?;
 
+    let load_ms = start.elapsed().as_secs_f64() * 1000.0;
+    metrics().query_latency_ms.observe(load_ms);
+    tracing::info!(trace_id = %trace_id, epoch = snapshot.epoch, rows = total_rows, parquet_segments = parquet_segs.len(), lls_segments = lls_segs.len(), pruned_segments = pruned_count, latency_ms = load_ms, "query snapshot loaded");
     println!(
         "🚀 [Epoch {} | {}] Loaded {} rows ({} Parquet, {} hot .lls) in {:.2} ms.",
         snapshot.epoch,

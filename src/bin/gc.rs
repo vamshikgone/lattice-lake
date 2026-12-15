@@ -1,6 +1,7 @@
 use lattice_lake::catalog::{Catalog, KeySpec};
 use lattice_lake::gc::{run_gc, GcConfig};
 use lattice_lake::object_storage::build_object_store_from_env;
+use lattice_lake::observability::{init_tracing, metrics, new_trace_id};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -18,6 +19,8 @@ fn has_flag(flag: &str) -> bool {
 
 #[tokio::main]
 async fn main() {
+    init_tracing("gc");
+    let trace_id = new_trace_id();
     let retain_epochs = parse_usize_arg("--retain-epochs", 10);
     let dry_run = has_flag("--dry-run");
     let prune_manifests = has_flag("--prune-manifests");
@@ -44,6 +47,10 @@ async fn main() {
         .await
         .expect("Garbage collection failed");
 
+    if !report.dry_run {
+        metrics().gc_reclaimed_bytes_total.inc_by(report.reclaimed_bytes);
+    }
+    tracing::info!(trace_id = %trace_id, dry_run = report.dry_run, retained = report.retained_epochs.len(), expired = report.expired_epochs.len(), deleted_segments = report.deleted_segments.len(), deleted_manifests = report.deleted_manifests.len(), reclaimed_bytes = report.reclaimed_bytes, "gc completed");
     let mode = if report.dry_run { "DRY-RUN" } else { "APPLIED" };
     println!(
         "✅ [{} | {}] GC finished in {:.2} ms",

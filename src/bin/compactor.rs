@@ -7,6 +7,7 @@ use arrow::record_batch::RecordBatch;
 use bytes::Bytes;
 use lattice_lake::catalog::{Catalog, KeySpec, SegmentEntry, SegmentKind};
 use lattice_lake::object_storage::build_object_store_from_env;
+use lattice_lake::observability::{init_tracing, metrics, new_trace_id};
 use lattice_lake::storage::{
     columns_to_record_batch, infer_unified_schema, PhysicalValue, ShreddedColumn,
 };
@@ -73,7 +74,8 @@ fn encode_snappy_parquet(batch: &RecordBatch) -> Result<Bytes, parquet::errors::
 
 #[tokio::main]
 async fn main() {
-    println!("🧹 Booting LatticeLake LSM Compactor (ObjectStore + Partitioned Parquet)...");
+    init_tracing("compactor");
+    let trace_id = new_trace_id();
     let (store, store_desc) =
         build_object_store_from_env().expect("Failed to initialize ObjectStore");
     let catalog = Catalog::open(Arc::clone(&store), KeySpec::Single("id".to_string()))
@@ -96,6 +98,7 @@ async fn main() {
         return;
     }
 
+    metrics().compaction_pending_segments.set(target_segments.len() as i64);
     let default_part = format!("dt={}", chrono::Utc::now().format("%Y-%m-%d"));
     let mut by_partition: BTreeMap<String, Vec<SegmentEntry>> = BTreeMap::new();
     for seg in target_segments {
@@ -252,6 +255,8 @@ async fn main() {
     };
     let removed = total_raw_rows.saturating_sub(total_output_rows);
 
+    let elapsed_ms = start_time.elapsed().as_secs_f64() * 1000.0;
+    metrics().compaction_duration_ms.observe(elapsed_ms);
     let new_snap = catalog
         .commit_with_retry(16, |s| {
             s.swap_compacted_many(&consumed_ids, compacted_entries.clone());
@@ -264,6 +269,7 @@ async fn main() {
         "⚙️ Compaction Math Complete. Raw Rows: {} | Output Rows: {} | Duplicates/Nulls Removed: {}",
         total_raw_rows, total_output_rows, removed
     );
+    tracing::info!(trace_id = %trace_id, from_epoch = snapshot.epoch, to_epoch = new_snap.epoch, files = compacted_entries.len(), retired = consumed_ids.len(), ratio = ratio, duration_ms = elapsed_ms, "compaction committed");
     println!(
         "✅ Epoch {} -> {} committed in {} ms. Wrote {} partitioned Parquet file(s) ({:.2} KB -> {:.2} KB, {:.1}x compression). Retired {} segment(s).",
         snapshot.epoch,

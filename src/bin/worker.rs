@@ -1,12 +1,15 @@
 use bytes::Bytes;
 use lattice_lake::catalog::{Catalog, KeySpec, SegmentEntry, SegmentKind};
+use lattice_lake::dlq::{emit_dlq_event, DlqEvent};
 use lattice_lake::object_storage::build_object_store_from_env;
+use lattice_lake::observability::{init_tracing, metrics, new_trace_id, spawn_metrics_server};
 use lattice_lake::sandbox::{CoercionRule, TargetType};
 use lattice_lake::storage::{PhysicalValue, ShreddedColumn};
 use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStore, PutPayload};
 use rdkafka::config::ClientConfig;
 use rdkafka::consumer::{CommitMode, Consumer, StreamConsumer};
+use rdkafka::message::{Header, OwnedHeaders};
 use rdkafka::producer::{FutureProducer, FutureRecord};
 use rdkafka::{Message, Offset, TopicPartitionList};
 use serde_json::{json, Value};
@@ -69,7 +72,7 @@ impl MicroBatchBuffer {
         value: &Value,
         dl: u8,
         rl: u8,
-        metrics: &mut WorkerMetrics,
+        batch_metrics: &mut WorkerMetrics,
         global_schema: &HashMap<String, i32>,
         rules: &HashMap<String, CoercionRule>,
     ) {
@@ -81,11 +84,19 @@ impl MicroBatchBuffer {
                     } else {
                         format!("{}.{}", path, key)
                     };
-                    self.shred(next_path, val, dl + 1, rl, metrics, global_schema, rules);
+                    self.shred(
+                        next_path,
+                        val,
+                        dl + 1,
+                        rl,
+                        batch_metrics,
+                        global_schema,
+                        rules,
+                    );
                 }
             }
             _ => {
-                let _sid = self.get_or_create_sid(&path, metrics, global_schema);
+                let _sid = self.get_or_create_sid(&path, batch_metrics, global_schema);
                 let col = self.columns.get_mut(&path).unwrap();
                 col.definition_levels.push(dl);
                 col.repetition_levels.push(rl);
@@ -96,7 +107,11 @@ impl MicroBatchBuffer {
                     Value::String(s) => {
                         if let Some(rule) = rules.get(&path) {
                             if let Some(healed) = rule.apply(s) {
-                                metrics.total_coerced += 1;
+                                batch_metrics.total_coerced += 1;
+                                metrics()
+                                    .rule_applied_total
+                                    .with_label_values(&[path.as_str(), &rule.short_name()])
+                                    .inc();
                                 match rule {
                                     CoercionRule::StripCurrencyToInt
                                     | CoercionRule::ExtractLeadingInt => healed
@@ -104,20 +119,26 @@ impl MicroBatchBuffer {
                                         .map(PhysicalValue::Int64)
                                         .unwrap_or(PhysicalValue::String(healed)),
                                     CoercionRule::ExtractIsoDate => PhysicalValue::String(healed),
-                                CoercionRule::RegexExtract { target_type, .. } => match target_type {
-                                    TargetType::Int64 => healed
-                                        .parse::<i64>()
-                                        .map(PhysicalValue::Int64)
-                                        .unwrap_or(PhysicalValue::String(healed)),
-                                    TargetType::Float64 => healed
-                                        .parse::<f64>()
-                                        .map(PhysicalValue::Float64)
-                                        .unwrap_or(PhysicalValue::String(healed)),
-                                    TargetType::Utf8 => PhysicalValue::String(healed),
-                                },
+                                    CoercionRule::RegexExtract { target_type, .. } => {
+                                        match target_type {
+                                            TargetType::Int64 => healed
+                                                .parse::<i64>()
+                                                .map(PhysicalValue::Int64)
+                                                .unwrap_or(PhysicalValue::String(healed)),
+                                            TargetType::Float64 => healed
+                                                .parse::<f64>()
+                                                .map(PhysicalValue::Float64)
+                                                .unwrap_or(PhysicalValue::String(healed)),
+                                            TargetType::Utf8 => PhysicalValue::String(healed),
+                                        }
+                                    }
                                 }
                             } else {
-                                metrics.total_quarantined += 1;
+                                batch_metrics.total_quarantined += 1;
+                                metrics()
+                                    .quarantined_total
+                                    .with_label_values(&[path.as_str(), "rule_failed"])
+                                    .inc();
                                 self.quarantine_log.push(json!({
                                     "path": path,
                                     "error": format!("{:?} Failed", rule),
@@ -126,7 +147,11 @@ impl MicroBatchBuffer {
                                 PhysicalValue::Null
                             }
                         } else if path == "id" {
-                            metrics.total_quarantined += 1;
+                            batch_metrics.total_quarantined += 1;
+                            metrics()
+                                .quarantined_total
+                                .with_label_values(&[path.as_str(), "type_mismatch"])
+                                .inc();
                             self.quarantine_log.push(json!({
                                 "path": path,
                                 "error": "TypeMismatch: Expected Int64",
@@ -148,11 +173,11 @@ impl MicroBatchBuffer {
     fn get_or_create_sid(
         &mut self,
         path: &String,
-        metrics: &mut WorkerMetrics,
+        batch_metrics: &mut WorkerMetrics,
         global_schema: &HashMap<String, i32>,
     ) -> i32 {
         if !self.columns.contains_key(path) {
-            metrics.new_paths_discovered += 1;
+            batch_metrics.new_paths_discovered += 1;
             let sid = if let Some(&global_sid) = global_schema.get(path) {
                 global_sid
             } else {
@@ -198,7 +223,7 @@ impl MicroBatchBuffer {
 #[allow(clippy::too_many_arguments)]
 async fn flush_batch(
     buffer: &mut MicroBatchBuffer,
-    metrics: &mut WorkerMetrics,
+    batch_metrics: &mut WorkerMetrics,
     pending_offsets: &mut HashMap<i32, i64>,
     batch_rule_epoch: u64,
     last_ts: &mut i64,
@@ -212,6 +237,7 @@ async fn flush_batch(
         return;
     }
 
+    let trace_id = new_trace_id();
     let now_utc = chrono::Utc::now();
     let now_ms = now_utc.timestamp_millis();
     let timestamp = if now_ms <= *last_ts { *last_ts + 1 } else { now_ms };
@@ -221,7 +247,7 @@ async fn flush_batch(
     let lls_name = format!("segment_{}.lls", timestamp);
     let llq_name = format!("segment_{}.llq", timestamp);
     let has_quarantine = !buffer.quarantine_log.is_empty();
-    let row_count = metrics.total_events_shredded;
+    let row_count = batch_metrics.total_events_shredded;
     let quarantine_count = buffer.quarantine_log.len();
     let (partition, offset_end) = pending_offsets
         .iter()
@@ -231,7 +257,6 @@ async fn flush_batch(
 
     let commit_start = Instant::now();
 
-    // 1. Write main shredded segment to ObjectStore
     let shredded_json = serde_json::to_string(&buffer.columns).unwrap();
     store
         .put(
@@ -241,8 +266,6 @@ async fn flush_batch(
         .await
         .expect("Failed to write .lls segment to ObjectStore");
 
-    // 2. Write quarantine segment if any records drifted
-    let mut quarantine_indicator = "";
     if has_quarantine {
         let llq_json = serde_json::to_string_pretty(&buffer.quarantine_log).unwrap();
         store
@@ -252,10 +275,8 @@ async fn flush_batch(
             )
             .await
             .expect("Failed to write .llq segment to ObjectStore");
-        quarantine_indicator = " | 🚨 Registered & Published .llq";
     }
 
-    // 3. Atomic Catalog CAS commit BEFORE advancing Kafka offsets
     let committed_snap = catalog
         .commit_with_retry(16, |s| {
             s.register_segment(SegmentEntry {
@@ -285,7 +306,6 @@ async fn flush_batch(
         .await
         .expect("Failed to commit worker batch to catalog");
 
-    // 4. Commit Kafka offsets ONLY after durable catalog visibility
     if !pending_offsets.is_empty() {
         let mut tpl = TopicPartitionList::new();
         for (&part, &off) in pending_offsets.iter() {
@@ -297,49 +317,80 @@ async fn flush_batch(
             .expect("Failed to commit Kafka offsets");
     }
 
-    // 5. Notify Reconciler
     if has_quarantine {
+        let headers = OwnedHeaders::new().insert(Header {
+            key: "trace_id",
+            value: Some(trace_id.as_str()),
+        });
         let _ = producer
             .send(
                 FutureRecord::to("llq_quarantine")
                     .payload(&llq_name)
-                    .key("quarantine"),
+                    .key("quarantine")
+                    .headers(headers),
                 Duration::from_secs(0),
             )
             .await;
     }
+    let commit_headers = OwnedHeaders::new().insert(Header {
+        key: "trace_id",
+        value: Some(trace_id.as_str()),
+    });
     let _ = producer
         .send(
             FutureRecord::to("lls_commits")
                 .payload(&lls_name)
-                .key("commit"),
+                .key("commit")
+                .headers(commit_headers),
             Duration::from_secs(0),
         )
         .await;
 
-    metrics.total_commit_time_us += commit_start.elapsed().as_micros();
+    batch_metrics.total_commit_time_us += commit_start.elapsed().as_micros();
+    metrics()
+        .events_shredded_total
+        .inc_by(batch_metrics.total_events_shredded as u64);
+    metrics()
+        .shred_latency_us
+        .observe(batch_metrics.total_shred_time_us as f64);
 
-    println!(
-        "📊 [Epoch {} | rules@{} | {} | flush={}] BATCH: {} rows ({} coerced, {} quarantined) | {} µs shred | 💾 {}{}",
-        committed_snap.epoch,
-        batch_rule_epoch,
-        partition_key,
-        reason,
-        metrics.total_events_shredded,
-        metrics.total_coerced,
-        metrics.total_quarantined,
-        metrics.total_shred_time_us,
-        lls_name,
-        quarantine_indicator
+    let pending_lls = committed_snap
+        .active_segments
+        .iter()
+        .filter(|s| matches!(s.kind, SegmentKind::HotLls | SegmentKind::BackfillLls))
+        .count() as i64;
+    metrics().compaction_pending_segments.set(pending_lls);
+
+    tracing::info!(
+        trace_id = %trace_id,
+        epoch = committed_snap.epoch,
+        rules_epoch = batch_rule_epoch,
+        partition = %partition_key,
+        segment_id = %lls_name,
+        quarantine_segment = if has_quarantine { llq_name.as_str() } else { "" },
+        flush_reason = reason,
+        rows = batch_metrics.total_events_shredded,
+        coerced = batch_metrics.total_coerced,
+        quarantined = batch_metrics.total_quarantined,
+        shred_us = batch_metrics.total_shred_time_us,
+        commit_us = batch_metrics.total_commit_time_us,
+        "batch committed"
     );
 
     buffer.clear();
-    metrics.reset_batch();
+    batch_metrics.reset_batch();
     pending_offsets.clear();
 }
 
 #[tokio::main]
 async fn main() {
+    init_tracing("worker");
+    let metrics_port: u16 = std::env::var("LATTICE_METRICS_PORT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(9101);
+    let _metrics_handle = spawn_metrics_server(metrics_port);
+
     let pid = std::process::id();
     let (store, store_desc) =
         build_object_store_from_env().expect("Failed to initialize ObjectStore");
@@ -361,13 +412,16 @@ async fn main() {
     consumer.subscribe(&["json_stream_1"]).unwrap();
 
     let boot_snap = catalog.load_latest().await.expect("Failed to load manifest");
-    println!(
-        "🚀 Worker (pid {}) Booted at Epoch {} | Store: {}",
-        pid, boot_snap.epoch, store_desc
+    tracing::info!(
+        pid = pid,
+        epoch = boot_snap.epoch,
+        store = %store_desc,
+        metrics_port = metrics_port,
+        "worker booted"
     );
 
     let mut buffer = MicroBatchBuffer::new();
-    let mut metrics = WorkerMetrics::new();
+    let mut batch_metrics = WorkerMetrics::new();
     let mut current_rules: HashMap<String, CoercionRule> = boot_snap.active_rules();
     let mut current_global_schema: HashMap<String, i32> = boot_snap.schema;
     let mut batch_rule_epoch: u64 = boot_snap.epoch;
@@ -383,50 +437,72 @@ async fn main() {
             msg_res = consumer.recv() => {
                 if let Ok(m) = msg_res {
                     if let Some(payload) = m.payload() {
-                        if let Ok(parsed_value) = serde_json::from_slice::<Value>(payload) {
-                            if buffer.current_record_index == 0 {
-                                if let Ok(snap) = catalog.load_latest().await {
-                                    batch_rule_epoch = snap.epoch;
-                                    current_rules = snap.active_rules();
-                                    current_global_schema = snap.schema;
+                        match serde_json::from_slice::<Value>(payload) {
+                            Ok(parsed_value) => {
+                                if buffer.current_record_index == 0 {
+                                    if let Ok(snap) = catalog.load_latest().await {
+                                        batch_rule_epoch = snap.epoch;
+                                        current_rules = snap.active_rules();
+                                        current_global_schema = snap.schema;
+                                    }
+                                    batch_timer = TokioInstant::now();
                                 }
-                                batch_timer = TokioInstant::now();
+
+                                let shred_start = Instant::now();
+                                buffer.shred(
+                                    String::new(),
+                                    &parsed_value,
+                                    0,
+                                    0,
+                                    &mut batch_metrics,
+                                    &current_global_schema,
+                                    &current_rules,
+                                );
+                                buffer.finalize_record();
+                                batch_metrics.total_shred_time_us += shred_start.elapsed().as_micros();
+                                batch_metrics.total_events_shredded += 1;
+
+                                pending_offsets
+                                    .entry(m.partition())
+                                    .and_modify(|off| *off = (*off).max(m.offset()))
+                                    .or_insert(m.offset());
+
+                                if buffer.current_record_index >= 1000 {
+                                    flush_batch(
+                                        &mut buffer,
+                                        &mut batch_metrics,
+                                        &mut pending_offsets,
+                                        batch_rule_epoch,
+                                        &mut last_ts,
+                                        &store,
+                                        &catalog,
+                                        &consumer,
+                                        &producer,
+                                        "size",
+                                    )
+                                    .await;
+                                    batch_timer = TokioInstant::now();
+                                }
                             }
-
-                            let shred_start = Instant::now();
-                            buffer.shred(
-                                String::new(),
-                                &parsed_value,
-                                0,
-                                0,
-                                &mut metrics,
-                                &current_global_schema,
-                                &current_rules,
-                            );
-                            buffer.finalize_record();
-                            metrics.total_shred_time_us += shred_start.elapsed().as_micros();
-                            metrics.total_events_shredded += 1;
-
-                            pending_offsets
-                                .entry(m.partition())
-                                .and_modify(|off| *off = (*off).max(m.offset()))
-                                .or_insert(m.offset());
-
-                            if buffer.current_record_index >= 1000 {
-                                flush_batch(
-                                    &mut buffer,
-                                    &mut metrics,
-                                    &mut pending_offsets,
-                                    batch_rule_epoch,
-                                    &mut last_ts,
-                                    &store,
-                                    &catalog,
-                                    &consumer,
-                                    &producer,
-                                    "size",
-                                )
-                                .await;
-                                batch_timer = TokioInstant::now();
+                            Err(parse_err) => {
+                                let dlq_evt = DlqEvent {
+                                    trace_id: new_trace_id(),
+                                    timestamp_ms: chrono::Utc::now().timestamp_millis(),
+                                    source: "worker".to_string(),
+                                    epoch: batch_rule_epoch,
+                                    segment_id: None,
+                                    column: None,
+                                    raw_payload: String::from_utf8_lossy(payload).into_owned(),
+                                    error: format!("MalformedJsonPayload: {}", parse_err),
+                                    attempted_rules: Vec::new(),
+                                    kafka_partition: Some(m.partition()),
+                                    kafka_offset: Some(m.offset()),
+                                };
+                                let _ = emit_dlq_event(&store, Some(&producer), &dlq_evt).await;
+                                pending_offsets
+                                    .entry(m.partition())
+                                    .and_modify(|off| *off = (*off).max(m.offset()))
+                                    .or_insert(m.offset());
                             }
                         }
                     }
@@ -436,7 +512,7 @@ async fn main() {
                 if buffer.current_record_index > 0 && batch_timer.elapsed().as_millis() >= 100 {
                     flush_batch(
                         &mut buffer,
-                        &mut metrics,
+                        &mut batch_metrics,
                         &mut pending_offsets,
                         batch_rule_epoch,
                         &mut last_ts,
@@ -451,14 +527,14 @@ async fn main() {
                 }
             }
             _ = tokio::signal::ctrl_c() => {
-                println!(
-                    "\n🛑 SIGINT received — draining {} buffered record(s)...",
-                    buffer.current_record_index
+                tracing::info!(
+                    buffered_records = buffer.current_record_index,
+                    "SIGINT received, draining buffer"
                 );
                 if buffer.current_record_index > 0 {
                     flush_batch(
                         &mut buffer,
-                        &mut metrics,
+                        &mut batch_metrics,
                         &mut pending_offsets,
                         batch_rule_epoch,
                         &mut last_ts,
@@ -470,7 +546,7 @@ async fn main() {
                     )
                     .await;
                 }
-                println!("✅ Worker drained cleanly. Exiting.");
+                tracing::info!("worker drained cleanly, exiting");
                 break;
             }
         }
