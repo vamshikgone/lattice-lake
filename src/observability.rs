@@ -42,6 +42,7 @@ pub struct LatticeMetrics {
     pub shred_latency_us: Histogram,
     pub quarantined_total: IntCounterVec,
     pub rule_applied_total: IntCounterVec,
+    pub shadow_eval_total: IntCounterVec,
 
     // --- Control Plane (Reconciler) ---
     pub routing_tier_total: IntCounterVec,
@@ -100,6 +101,15 @@ pub fn metrics() -> &'static LatticeMetrics {
                 "Total inline rule applications by column and rule name",
             ),
             &["column", "rule"],
+        )
+        .unwrap();
+
+        let shadow_eval_total = IntCounterVec::new(
+            Opts::new(
+                "lattice_shadow_eval_total",
+                "Live non-destructive shadow rule evaluations on worker traffic",
+            ),
+            &["column", "rule", "outcome"],
         )
         .unwrap();
 
@@ -197,6 +207,7 @@ pub fn metrics() -> &'static LatticeMetrics {
         registry.register(Box::new(shred_latency_us.clone())).unwrap();
         registry.register(Box::new(quarantined_total.clone())).unwrap();
         registry.register(Box::new(rule_applied_total.clone())).unwrap();
+        registry.register(Box::new(shadow_eval_total.clone())).unwrap();
         registry.register(Box::new(routing_tier_total.clone())).unwrap();
         registry.register(Box::new(rule_lifecycle_total.clone())).unwrap();
         registry.register(Box::new(embedding_latency_ms.clone())).unwrap();
@@ -216,6 +227,7 @@ pub fn metrics() -> &'static LatticeMetrics {
             shred_latency_us,
             quarantined_total,
             rule_applied_total,
+            shadow_eval_total,
             routing_tier_total,
             rule_lifecycle_total,
             embedding_latency_ms,

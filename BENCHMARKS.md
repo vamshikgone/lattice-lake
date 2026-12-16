@@ -91,3 +91,17 @@
 | **Typed Parquet + DataFusion Round-Trip** | `src/storage.rs` | `Decimal128(12,2)`, `Timestamp(Microsecond, UTC)`, `Date32`, `List<Int64>`, and `Struct` survive shred → Snappy Parquet → DataFusion SQL (`SUM(amount) = 200.00`) |
 | **Strict Drift Quarantine & DLQ** | `worker`, `reconciler` | Incoming type mismatches against `schema_def` quarantine instead of widening to `Utf8`; incompatible schema proposals emit full-context `DlqEvent` |
 | **Unit Test Suite** | `cargo test --lib` | **26 passed, 0 failed** in `0.47s` |
+
+---
+
+## 7. Workstream 3 — Neurosymbolic Control Plane Hardening
+
+**Scope:** Human-in-the-loop (HITL) governance (`PendingApproval` + `lattice_ctl`), rollback cooldown windows, stateless `ObjectStore` cluster persistence (`control_plane/lattice_clusters.json`), and non-destructive live worker shadow evaluation.
+
+| Check | Module / Binary | Verified Result |
+| :--- | :--- | :--- |
+| **HITL Governance & Cooldown** | `src/catalog.rs` | `hitl_columns` routes validated shadow rules to `PendingApproval`; `approve_rule` / `reject_rule` CAS transitions enforce steward sign-off; `rollback_cooldown_epochs` blocks rule flapping |
+| **Steward CLI** | `src/bin/lattice_ctl.rs` | Supports `list-rules`, `require-approval`, `approve`, `reject`, and `rollback` over `ObjectStore` CAS manifests |
+| **Stateless Cluster Sync** | `src/router.rs`, `reconciler` | Drift clusters sync to/from `ObjectStore` (`control_plane/lattice_clusters.json`) on boot and after Tier-2 learning |
+| **Live Shadow Telemetry** | `src/bin/worker.rs`, `src/observability.rs` | Evaluates `shadow_rules()` non-destructively on live traffic; exports `lattice_shadow_eval_total{column,rule,outcome}` |
+| **Unit Test Suite** | `cargo test --lib` | **30 passed, 0 failed** in `1.04s` |

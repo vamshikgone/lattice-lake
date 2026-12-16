@@ -27,6 +27,8 @@ pub struct WorkerMetrics {
     pub new_paths_discovered: usize,
     pub total_coerced: usize,
     pub total_quarantined: usize,
+    pub shadow_passes: usize,
+    pub shadow_failures: usize,
 }
 
 impl WorkerMetrics {
@@ -38,6 +40,8 @@ impl WorkerMetrics {
             new_paths_discovered: 0,
             total_coerced: 0,
             total_quarantined: 0,
+            shadow_passes: 0,
+            shadow_failures: 0,
         }
     }
 
@@ -47,6 +51,8 @@ impl WorkerMetrics {
         self.total_commit_time_us = 0;
         self.total_coerced = 0;
         self.total_quarantined = 0;
+        self.shadow_passes = 0;
+        self.shadow_failures = 0;
     }
 }
 
@@ -77,6 +83,7 @@ impl MicroBatchBuffer {
         global_schema: &HashMap<String, i32>,
         schema_def: &SchemaDefinition,
         rules: &HashMap<String, CoercionRule>,
+        shadow_rules: &HashMap<String, CoercionRule>,
     ) {
         let expected_field_type = schema_def.field(&path).map(|f| &f.field_type);
         let treat_as_nested_struct = matches!(expected_field_type, Some(FieldType::Struct(_)));
@@ -98,6 +105,7 @@ impl MicroBatchBuffer {
                         global_schema,
                         schema_def,
                         rules,
+                        shadow_rules,
                     );
                 }
             }
@@ -111,6 +119,29 @@ impl MicroBatchBuffer {
                     Value::Number(n) if n.is_i64() => PhysicalValue::Int64(n.as_i64().unwrap()),
                     Value::Number(n) if n.is_f64() => PhysicalValue::Float64(n.as_f64().unwrap()),
                     Value::String(s) => {
+                        if let Some(shadow_rule) = shadow_rules.get(&path) {
+                            if shadow_rule.apply(s).is_some() {
+                                batch_metrics.shadow_passes += 1;
+                                metrics()
+                                    .shadow_eval_total
+                                    .with_label_values(&[
+                                        path.as_str(),
+                                        &shadow_rule.short_name(),
+                                        "pass",
+                                    ])
+                                    .inc();
+                            } else {
+                                batch_metrics.shadow_failures += 1;
+                                metrics()
+                                    .shadow_eval_total
+                                    .with_label_values(&[
+                                        path.as_str(),
+                                        &shadow_rule.short_name(),
+                                        "fail",
+                                    ])
+                                    .inc();
+                            }
+                        }
                         if let Some(rule) = rules.get(&path) {
                             if let Some(healed) = rule.apply(s) {
                                 batch_metrics.total_coerced += 1;
@@ -413,6 +444,8 @@ async fn flush_batch(
         rows = batch_metrics.total_events_shredded,
         coerced = batch_metrics.total_coerced,
         quarantined = batch_metrics.total_quarantined,
+        shadow_passes = batch_metrics.shadow_passes,
+        shadow_failures = batch_metrics.shadow_failures,
         shred_us = batch_metrics.total_shred_time_us,
         commit_us = batch_metrics.total_commit_time_us,
         "batch committed"
@@ -464,6 +497,7 @@ async fn main() {
     let mut buffer = MicroBatchBuffer::new();
     let mut batch_metrics = WorkerMetrics::new();
     let mut current_rules: HashMap<String, CoercionRule> = boot_snap.active_rules();
+    let mut current_shadow_rules: HashMap<String, CoercionRule> = boot_snap.shadow_rules();
     let mut current_global_schema: HashMap<String, i32> = boot_snap.schema;
     let mut current_schema_def: SchemaDefinition = boot_snap.schema_def;
     let mut batch_rule_epoch: u64 = boot_snap.epoch;
@@ -485,6 +519,7 @@ async fn main() {
                                     if let Ok(snap) = catalog.load_latest().await {
                                         batch_rule_epoch = snap.epoch;
                                         current_rules = snap.active_rules();
+                                        current_shadow_rules = snap.shadow_rules();
                                         current_global_schema = snap.schema;
                                         current_schema_def = snap.schema_def;
                                     }
@@ -501,6 +536,7 @@ async fn main() {
                                     &current_global_schema,
                                     &current_schema_def,
                                     &current_rules,
+                                    &current_shadow_rules,
                                 );
                                 buffer.finalize_record();
                                 batch_metrics.total_shred_time_us += shred_start.elapsed().as_micros();
