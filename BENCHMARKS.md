@@ -54,7 +54,7 @@
 | # | Workstream | Status | Implemented | Remaining |
 | :--- | :--- | :--- | :--- | :--- |
 | **1** | **Correctness & Consistency** | **Done** | Versioned JSON manifests (`src/catalog.rs`), atomic `PutMode::Create` CAS commits, monotonic `epoch` fencing, manual multi-partition Kafka offset commits, `tokio::select!` idle-flush + `SIGINT` drain, `KeySpec` (`Single`, `Composite`, `AppendOnly`) | True Kafka 2PC transactions |
-| **2** | **Schema Management** | **Minimal** | Dynamic Arrow inference (`Int64`, `Float64`, `Utf8`, `Boolean`), catalog-tracked column SIDs | Nested structs/arrays/maps, `Decimal128`/timestamps/binary, `BACKWARD`/`FORWARD`/`FULL` compatibility rules, Schema Registry |
+| **2** | **Schema Management** | **Done (v1)** | Typed `SchemaDefinition` (`Decimal128`, `TimestampUtc`, `Date32`, `Binary`, `List`, `Struct`), `Backward`/`Forward`/`Full` compatibility engine, atomic versioned schema commits, strict worker/reconciler enforcement | External Schema Registry wire protocol, map types, schema-evolution shadow proposals |
 | **3** | **Neurosymbolic Control Plane** | **Partial** | 4-tier cascade (Tier 0–3), sandbox safety invariants, rule provenance & non-destructive rollback in catalog | Extensible rule DSL/WASM (beyond 3 enums), HNSW vector index, shadow mode, automatic regression rollback, HITL approval |
 | **4** | **Storage & Compaction** | **Done (v1)** | Unified `ObjectStore` (`local` + S3/S3Mock), `dt=YYYY-MM-DD` partitioned Snappy Parquet, `--partition` pruning, `--epoch` time-travel, manifest-safe `gc` binary (`--retain-epochs`, `--dry-run`, `--prune-manifests`) | Out-of-core streaming compaction, multi-level LSM/delete vectors, Iceberg/Hudi metadata export |
 | **5** | **Scalability & Distribution** | **Not Started** | Single-process release binaries against 3-node Redpanda | Multi-worker partition scaling benchmarks, sharded reconcilers, distributed compaction |
@@ -77,3 +77,17 @@
 | **Durable S3 DLQ** | `s3://lattice-lake/dlq/dt=2026-12-15/` | `2` full-context JSON DLQ objects persisted (`worker` malformed JSON + `reconciler` Tier-3 batch) |
 | **Alerting & Scrape Config** | `ops/prometheus.yml`, `ops/alerts.yml` | 5 SLO alert rules (quarantine spike, compaction lag, auto-rollback, CAS conflict rate, DLQ events) |
 | **Unit Test Suite** | `cargo test --lib` | **15 passed, 0 failed** (including Prometheus exposition + DLQ ObjectStore persistence) |
+
+---
+
+## 6. Workstream 2 — Typed Schema Evolution & Compatibility Verification
+
+**Scope:** Typed `SchemaDefinition` (`Int64`, `Float64`, `Utf8`, `Boolean`, `Decimal128`, `TimestampUtc`, `Date32`, `Binary`, `List`, `Struct`), compatibility modes (`Backward`, `Forward`, `Full`, `None`), atomic epoch-coupled schema commits, and strict worker/reconciler enforcement.
+
+| Check | Module / Binary | Verified Result |
+| :--- | :--- | :--- |
+| **Compatibility Matrix** | `src/schema.rs` | Nullable additions pass `Backward`/`Full`; non-nullable additions, column removals, and `Int64 → Utf8` changes rejected; `Decimal128` precision widening allowed |
+| **Atomic Schema Commits & Time-Travel** | `src/catalog.rs` | Schema changes commit atomically with epoch increments; incompatible changes abort without advancing epoch; `load_epoch(e)` preserves historical `schema_def.version` |
+| **Typed Parquet + DataFusion Round-Trip** | `src/storage.rs` | `Decimal128(12,2)`, `Timestamp(Microsecond, UTC)`, `Date32`, `List<Int64>`, and `Struct` survive shred → Snappy Parquet → DataFusion SQL (`SUM(amount) = 200.00`) |
+| **Strict Drift Quarantine & DLQ** | `worker`, `reconciler` | Incoming type mismatches against `schema_def` quarantine instead of widening to `Utf8`; incompatible schema proposals emit full-context `DlqEvent` |
+| **Unit Test Suite** | `cargo test --lib` | **26 passed, 0 failed** in `0.47s` |

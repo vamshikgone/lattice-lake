@@ -1,11 +1,11 @@
 use bytes::Bytes;
-use lattice_lake::catalog::{Catalog, KeySpec, RuleState, SegmentEntry, SegmentKind};
+use lattice_lake::catalog::{Catalog, CatalogError, KeySpec, RuleState, SegmentEntry, SegmentKind};
 use lattice_lake::dlq::{emit_dlq_event, DlqEvent};
 use lattice_lake::object_storage::build_object_store_from_env;
 use lattice_lake::observability::{init_tracing, metrics, new_trace_id, spawn_metrics_server};
 use lattice_lake::router::{RoutingDecision, VectorRouter};
 use lattice_lake::sandbox::{validate_rule_on_batch, CoercionRule, SandboxConfig};
-use lattice_lake::storage::{PhysicalValue, ShreddedColumn};
+use lattice_lake::storage::{infer_column_field_type, PhysicalValue, ShreddedColumn};
 use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStore, PutPayload};
 use rdkafka::config::ClientConfig;
@@ -622,40 +622,80 @@ async fn main() {
 
                     if let Ok(res) = store.get(&obj_path).await {
                         if let Ok(bytes) = res.bytes().await {
-                            if let Ok(json_map) =
-                                serde_json::from_slice::<HashMap<String, Value>>(&bytes)
+                            if let Ok(col_map) =
+                                serde_json::from_slice::<HashMap<String, ShreddedColumn>>(&bytes)
                             {
                                 let latest =
                                     catalog.load_latest().await.expect("Failed to load manifest");
-                                let missing_paths: Vec<String> = json_map
-                                    .keys()
-                                    .filter(|k| !latest.schema.contains_key(*k))
-                                    .cloned()
-                                    .collect();
+                                let mut proposed_cols: Vec<(String, lattice_lake::schema::FieldType)> =
+                                    Vec::new();
+                                for (col_name, col_data) in &col_map {
+                                    if let Some(inferred_ty) = infer_column_field_type(col_data) {
+                                        let needs_update = match latest.schema_def.field(col_name) {
+                                            None => true,
+                                            Some(existing) => existing.field_type != inferred_ty,
+                                        };
+                                        if needs_update {
+                                            proposed_cols.push((col_name.clone(), inferred_ty));
+                                        }
+                                    }
+                                }
 
-                                if !missing_paths.is_empty() {
-                                    let new_snap = catalog
+                                if !proposed_cols.is_empty() {
+                                    match catalog
                                         .commit_with_retry(16, |s| {
-                                            let mut next_sid =
-                                                s.schema.values().copied().max().unwrap_or(0) + 1;
-                                            for path in &missing_paths {
-                                                if !s.schema.contains_key(path) {
-                                                    s.schema.insert(path.clone(), next_sid);
-                                                    next_sid += 1;
-                                                }
+                                            for (col_name, ft) in &proposed_cols {
+                                                s.propose_column(col_name.clone(), ft.clone(), true)?;
                                             }
                                             Ok(())
                                         })
                                         .await
-                                        .expect("Failed to commit schema promotion");
-
-                                    tracing::info!(
-                                        trace_id = %trace_id,
-                                        epoch = new_snap.epoch,
-                                        segment_id = file_name,
-                                        promoted_paths = missing_paths.len(),
-                                        "schema paths promoted"
-                                    );
+                                    {
+                                        Ok(new_snap) => {
+                                            tracing::info!(
+                                                trace_id = %trace_id,
+                                                epoch = new_snap.epoch,
+                                                schema_version = new_snap.schema_def.version,
+                                                segment_id = file_name,
+                                                promoted_cols = proposed_cols.len(),
+                                                "typed schema evolution committed"
+                                            );
+                                        }
+                                        Err(CatalogError::SchemaIncompatible(violations)) => {
+                                            let err_msg = violations
+                                                .iter()
+                                                .map(|v| v.to_string())
+                                                .collect::<Vec<_>>()
+                                                .join("; ");
+                                            let dlq_evt = DlqEvent {
+                                                trace_id: trace_id.clone(),
+                                                timestamp_ms: chrono::Utc::now().timestamp_millis(),
+                                                source: "reconciler".to_string(),
+                                                epoch: latest.epoch,
+                                                segment_id: Some(file_name.to_string()),
+                                                column: proposed_cols.first().map(|(c, _)| c.clone()),
+                                                raw_payload: serde_json::to_string(&proposed_cols)
+                                                    .unwrap_or_default(),
+                                                error: format!("SchemaIncompatible: {}", err_msg),
+                                                attempted_rules: Vec::new(),
+                                                kafka_partition: Some(m.partition()),
+                                                kafka_offset: Some(m.offset()),
+                                            };
+                                            let _ = emit_dlq_event(
+                                                &store,
+                                                Some(&dlq_producer),
+                                                &dlq_evt,
+                                            )
+                                            .await;
+                                        }
+                                        Err(e) => {
+                                            tracing::error!(
+                                                trace_id = %trace_id,
+                                                error = %e,
+                                                "failed to commit schema promotion"
+                                            );
+                                        }
+                                    }
                                 }
                             }
                         }

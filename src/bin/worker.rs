@@ -4,7 +4,8 @@ use lattice_lake::dlq::{emit_dlq_event, DlqEvent};
 use lattice_lake::object_storage::build_object_store_from_env;
 use lattice_lake::observability::{init_tracing, metrics, new_trace_id, spawn_metrics_server};
 use lattice_lake::sandbox::{CoercionRule, TargetType};
-use lattice_lake::storage::{PhysicalValue, ShreddedColumn};
+use lattice_lake::schema::{FieldType, SchemaDefinition};
+use lattice_lake::storage::{json_to_physical_value, PhysicalValue, ShreddedColumn};
 use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStore, PutPayload};
 use rdkafka::config::ClientConfig;
@@ -74,10 +75,14 @@ impl MicroBatchBuffer {
         rl: u8,
         batch_metrics: &mut WorkerMetrics,
         global_schema: &HashMap<String, i32>,
+        schema_def: &SchemaDefinition,
         rules: &HashMap<String, CoercionRule>,
     ) {
+        let expected_field_type = schema_def.field(&path).map(|f| &f.field_type);
+        let treat_as_nested_struct = matches!(expected_field_type, Some(FieldType::Struct(_)));
+
         match value {
-            Value::Object(map) => {
+            Value::Object(map) if !treat_as_nested_struct => {
                 for (key, val) in map {
                     let next_path = if path.is_empty() {
                         key.clone()
@@ -91,6 +96,7 @@ impl MicroBatchBuffer {
                         rl,
                         batch_metrics,
                         global_schema,
+                        schema_def,
                         rules,
                     );
                 }
@@ -158,11 +164,46 @@ impl MicroBatchBuffer {
                                 "raw_value": s
                             }));
                             PhysicalValue::Null
+                        } else if let Some(exp_ty) = expected_field_type {
+                            match json_to_physical_value(value, Some(exp_ty)) {
+                                Ok(pv) => pv,
+                                Err(reason) => {
+                                    batch_metrics.total_quarantined += 1;
+                                    metrics()
+                                        .quarantined_total
+                                        .with_label_values(&[path.as_str(), "schema_type_mismatch"])
+                                        .inc();
+                                    self.quarantine_log.push(json!({
+                                        "path": path,
+                                        "error": format!("SchemaTypeMismatch: {}", reason),
+                                        "raw_value": s
+                                    }));
+                                    PhysicalValue::Null
+                                }
+                            }
                         } else {
                             PhysicalValue::String(s.clone())
                         }
                     }
                     Value::Bool(b) => PhysicalValue::Boolean(*b),
+                    Value::Array(_) | Value::Object(_) => {
+                        match json_to_physical_value(value, expected_field_type) {
+                            Ok(pv) => pv,
+                            Err(reason) => {
+                                batch_metrics.total_quarantined += 1;
+                                metrics()
+                                    .quarantined_total
+                                    .with_label_values(&[path.as_str(), "schema_type_mismatch"])
+                                    .inc();
+                                self.quarantine_log.push(json!({
+                                    "path": path,
+                                    "error": format!("SchemaTypeMismatch: {}", reason),
+                                    "raw_value": value.to_string()
+                                }));
+                                PhysicalValue::Null
+                            }
+                        }
+                    }
                     _ => PhysicalValue::Null,
                 };
                 col.values.push(phys_val);
@@ -424,6 +465,7 @@ async fn main() {
     let mut batch_metrics = WorkerMetrics::new();
     let mut current_rules: HashMap<String, CoercionRule> = boot_snap.active_rules();
     let mut current_global_schema: HashMap<String, i32> = boot_snap.schema;
+    let mut current_schema_def: SchemaDefinition = boot_snap.schema_def;
     let mut batch_rule_epoch: u64 = boot_snap.epoch;
     let mut last_ts: i64 = 0;
     let mut pending_offsets: HashMap<i32, i64> = HashMap::new();
@@ -444,6 +486,7 @@ async fn main() {
                                         batch_rule_epoch = snap.epoch;
                                         current_rules = snap.active_rules();
                                         current_global_schema = snap.schema;
+                                        current_schema_def = snap.schema_def;
                                     }
                                     batch_timer = TokioInstant::now();
                                 }
@@ -456,6 +499,7 @@ async fn main() {
                                     0,
                                     &mut batch_metrics,
                                     &current_global_schema,
+                                    &current_schema_def,
                                     &current_rules,
                                 );
                                 buffer.finalize_record();

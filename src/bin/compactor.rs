@@ -32,7 +32,11 @@ fn canonical_key_part(val: &PhysicalValue) -> Option<String> {
         PhysicalValue::Float64(f) => Some(format!("f:{}", f.to_bits())),
         PhysicalValue::String(s) => Some(format!("s:{}", s)),
         PhysicalValue::Boolean(b) => Some(format!("b:{}", b)),
-        PhysicalValue::Null => None,
+        PhysicalValue::Decimal128 { value, scale, .. } => Some(format!("d:{}:{}", value, scale)),
+        PhysicalValue::TimestampMicros(us) => Some(format!("ts:{:020}", us)),
+        PhysicalValue::Date32(days) => Some(format!("dt:{:010}", days)),
+        PhysicalValue::Binary(b) => Some(format!("bin:{:x?}", b)),
+        PhysicalValue::List(_) | PhysicalValue::Struct(_) | PhysicalValue::Null => None,
     }
 }
 
