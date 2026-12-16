@@ -43,6 +43,7 @@ pub struct SegmentEntry {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum RuleState {
     Shadow,
+    PendingApproval,
     Active,
     RolledBack,
 }
@@ -51,6 +52,10 @@ impl Default for RuleState {
     fn default() -> Self {
         RuleState::Active
     }
+}
+
+fn default_rollback_cooldown() -> u64 {
+    5
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -72,6 +77,10 @@ pub struct RuleProvenance {
     pub live_failures: usize,
     #[serde(default)]
     pub rollback_reason: Option<String>,
+    #[serde(default)]
+    pub rolled_back_at_epoch: Option<u64>,
+    #[serde(default)]
+    pub approved_by: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -84,6 +93,10 @@ pub struct CatalogSnapshot {
     #[serde(default)]
     pub schema_def: SchemaDefinition,
     pub rules: HashMap<String, RuleProvenance>,
+    #[serde(default)]
+    pub hitl_columns: HashSet<String>,
+    #[serde(default = "default_rollback_cooldown")]
+    pub rollback_cooldown_epochs: u64,
     pub active_segments: Vec<SegmentEntry>,
     pub retired_segments: Vec<String>,
 }
@@ -97,6 +110,8 @@ impl CatalogSnapshot {
             compatibility_mode: CompatibilityMode::default(),
             schema_def: SchemaDefinition::empty(),
             rules: HashMap::new(),
+            hitl_columns: HashSet::new(),
+            rollback_cooldown_epochs: default_rollback_cooldown(),
             active_segments: Vec::new(),
             retired_segments: Vec::new(),
         }
@@ -116,6 +131,18 @@ impl CatalogSnapshot {
             .filter(|(_, prov)| prov.state == RuleState::Shadow)
             .map(|(col, prov)| (col.clone(), prov.rule.clone()))
             .collect()
+    }
+
+    pub fn pending_approval_rules(&self) -> HashMap<String, RuleProvenance> {
+        self.rules
+            .iter()
+            .filter(|(_, prov)| prov.state == RuleState::PendingApproval)
+            .map(|(col, prov)| (col.clone(), prov.clone()))
+            .collect()
+    }
+
+    pub fn require_hitl_approval(&mut self, col: String) -> bool {
+        self.hitl_columns.insert(col)
     }
 
     pub fn segments_by_kind(&self, kind: SegmentKind) -> Vec<&SegmentEntry> {
@@ -224,12 +251,15 @@ impl CatalogSnapshot {
                 live_samples: 0,
                 live_failures: 0,
                 rollback_reason: None,
+                rolled_back_at_epoch: None,
+                approved_by: None,
             },
         );
         true
     }
 
     /// Registers a newly synthesized rule in Shadow mode before activating on the hot path.
+    /// Blocks re-registration of a rolled-back rule until `rollback_cooldown_epochs` have elapsed.
     pub fn register_shadow_rule(
         &mut self,
         col: String,
@@ -238,10 +268,20 @@ impl CatalogSnapshot {
         pass_rate: f64,
     ) -> bool {
         if let Some(existing) = self.rules.get(&col) {
-            if existing.rule == rule
-                && matches!(existing.state, RuleState::Shadow | RuleState::Active)
-            {
-                return false;
+            if existing.rule == rule {
+                if matches!(
+                    existing.state,
+                    RuleState::Shadow | RuleState::PendingApproval | RuleState::Active
+                ) {
+                    return false;
+                }
+                if existing.state == RuleState::RolledBack {
+                    if let Some(rb_epoch) = existing.rolled_back_at_epoch {
+                        if self.epoch.saturating_sub(rb_epoch) < self.rollback_cooldown_epochs {
+                            return false;
+                        }
+                    }
+                }
             }
         }
         let target_epoch = self.epoch;
@@ -259,13 +299,16 @@ impl CatalogSnapshot {
                 live_samples: 0,
                 live_failures: 0,
                 rollback_reason: None,
+                rolled_back_at_epoch: None,
+                approved_by: None,
             },
         );
         true
     }
 
-    /// Records shadow evaluation results. Returns `Some(true)` if promoted to Active,
-    /// `Some(false)` if rejected/rolled back, or `None` if still collecting samples.
+    /// Records shadow evaluation results. Returns the transitioned `RuleState`
+    /// (`Active`, `PendingApproval` if column requires HITL sign-off, or `RolledBack`),
+    /// or `None` if still collecting samples.
     pub fn record_shadow_observation(
         &mut self,
         col: &str,
@@ -273,8 +316,9 @@ impl CatalogSnapshot {
         successes: usize,
         min_samples: usize,
         min_pass_rate: f64,
-    ) -> Option<bool> {
+    ) -> Option<RuleState> {
         let target_epoch = self.epoch;
+        let requires_hitl = self.hitl_columns.contains(col);
         let prov = self.rules.get_mut(col)?;
         if prov.state != RuleState::Shadow {
             return None;
@@ -289,14 +333,22 @@ impl CatalogSnapshot {
         let rate = prov.shadow_successes as f64 / prov.shadow_samples as f64;
         prov.pass_rate = rate;
         if rate >= min_pass_rate {
-            prov.state = RuleState::Active;
-            prov.active = true;
-            prov.promoted_at_epoch = target_epoch;
-            prov.rollback_reason = None;
-            Some(true)
+            if requires_hitl {
+                prov.state = RuleState::PendingApproval;
+                prov.active = false;
+                prov.rollback_reason = None;
+                Some(RuleState::PendingApproval)
+            } else {
+                prov.state = RuleState::Active;
+                prov.active = true;
+                prov.promoted_at_epoch = target_epoch;
+                prov.rollback_reason = None;
+                Some(RuleState::Active)
+            }
         } else {
             prov.state = RuleState::RolledBack;
             prov.active = false;
+            prov.rolled_back_at_epoch = Some(target_epoch);
             prov.rollback_reason = Some(format!(
                 "Shadow validation failed: {:.1}% pass rate ({}/{}) below {:.1}%",
                 rate * 100.0,
@@ -304,8 +356,39 @@ impl CatalogSnapshot {
                 prov.shadow_samples,
                 min_pass_rate * 100.0
             ));
-            Some(false)
+            Some(RuleState::RolledBack)
         }
+    }
+
+    /// Steward sign-off: promotes a `PendingApproval` (or `Shadow`) rule to `Active`.
+    pub fn approve_rule(&mut self, col: &str, approver: String) -> bool {
+        let target_epoch = self.epoch;
+        if let Some(prov) = self.rules.get_mut(col) {
+            if matches!(prov.state, RuleState::PendingApproval | RuleState::Shadow) {
+                prov.state = RuleState::Active;
+                prov.active = true;
+                prov.promoted_at_epoch = target_epoch;
+                prov.approved_by = Some(approver);
+                prov.rollback_reason = None;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Steward rejection: moves a `PendingApproval` (or `Shadow`) rule to `RolledBack` with cooldown.
+    pub fn reject_rule(&mut self, col: &str, reason: String) -> bool {
+        let target_epoch = self.epoch;
+        if let Some(prov) = self.rules.get_mut(col) {
+            if matches!(prov.state, RuleState::PendingApproval | RuleState::Shadow) {
+                prov.state = RuleState::RolledBack;
+                prov.active = false;
+                prov.rolled_back_at_epoch = Some(target_epoch);
+                prov.rollback_reason = Some(format!("Rejected by steward: {}", reason));
+                return true;
+            }
+        }
+        false
     }
 
     /// Records live hot-path telemetry for an Active rule. Returns `true` if the rule
@@ -318,6 +401,7 @@ impl CatalogSnapshot {
         min_samples: usize,
         max_failure_rate: f64,
     ) -> bool {
+        let target_epoch = self.epoch;
         let prov = match self.rules.get_mut(col) {
             Some(p) if p.state == RuleState::Active => p,
             _ => return false,
@@ -333,6 +417,7 @@ impl CatalogSnapshot {
         if fail_rate > max_failure_rate {
             prov.state = RuleState::RolledBack;
             prov.active = false;
+            prov.rolled_back_at_epoch = Some(target_epoch);
             prov.rollback_reason = Some(format!(
                 "Auto-rollback on live regression: {:.1}% failure rate ({}/{}) exceeded {:.1}%",
                 fail_rate * 100.0,
@@ -346,10 +431,12 @@ impl CatalogSnapshot {
     }
 
     pub fn rollback_rule(&mut self, col: &str) -> bool {
+        let target_epoch = self.epoch;
         if let Some(prov) = self.rules.get_mut(col) {
             if prov.active || prov.state != RuleState::RolledBack {
                 prov.active = false;
                 prov.state = RuleState::RolledBack;
+                prov.rolled_back_at_epoch = Some(target_epoch);
                 prov.rollback_reason = Some("Manual rollback".to_string());
                 return true;
             }
@@ -841,7 +928,7 @@ mod tests {
             .commit(2, |s| {
                 assert_eq!(
                     s.record_shadow_observation("id", 15, 15, 20, 0.95),
-                    Some(true)
+                    Some(RuleState::Active)
                 );
                 Ok(())
             })
@@ -934,7 +1021,6 @@ mod tests {
         assert_eq!(snap2.schema_def.fields.len(), 3);
         assert_eq!(snap2.schema.get("created_at"), Some(&3));
 
-        // Time-travel to Epoch 1 still sees Schema v1 (2 fields)
         let hist = catalog.load_epoch(1).await.unwrap();
         assert_eq!(hist.schema_def.version, 1);
         assert_eq!(hist.schema_def.fields.len(), 2);
@@ -956,7 +1042,6 @@ mod tests {
             .await
             .unwrap();
 
-        // Breaking change: id Int64 -> Utf8 under Backward mode must fail atomically
         let err = catalog
             .commit(1, |s| {
                 s.propose_column("id".to_string(), FieldType::Utf8, false)?;
@@ -986,7 +1071,6 @@ mod tests {
                     },
                     true,
                 )?);
-                // Re-proposing identical column is a no-op
                 assert!(!s.propose_column(
                     "amount".to_string(),
                     FieldType::Decimal128 {
@@ -1002,5 +1086,154 @@ mod tests {
 
         assert_eq!(snap1.schema_def.version, 1);
         assert_eq!(snap1.schema_def.fields.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn hitl_column_routes_shadow_rule_to_pending_approval_until_steward_approves() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let catalog = Catalog::open(store, KeySpec::Single("id".to_string()))
+            .await
+            .unwrap();
+
+        catalog
+            .commit(0, |s| {
+                s.require_hitl_approval("amount".to_string());
+                s.register_shadow_rule(
+                    "amount".to_string(),
+                    CoercionRule::StripCurrencyToInt,
+                    "seg_1.llq".to_string(),
+                    1.0,
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let snap2 = catalog
+            .commit(1, |s| {
+                let state = s.record_shadow_observation("amount", 20, 20, 10, 0.95);
+                assert_eq!(state, Some(RuleState::PendingApproval));
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        assert!(snap2.active_rules().is_empty());
+        assert_eq!(snap2.pending_approval_rules().len(), 1);
+
+        let snap3 = catalog
+            .commit(2, |s| {
+                assert!(s.approve_rule("amount", "steward@lattice".to_string()));
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(
+            snap3.active_rules().get("amount"),
+            Some(&CoercionRule::StripCurrencyToInt)
+        );
+        assert_eq!(
+            snap3.rules["amount"].approved_by.as_deref(),
+            Some("steward@lattice")
+        );
+    }
+
+    #[tokio::test]
+    async fn rollback_cooldown_prevents_rule_flapping_until_window_expires() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let catalog = Catalog::open(store, KeySpec::Single("id".to_string()))
+            .await
+            .unwrap();
+
+        catalog
+            .commit(0, |s| {
+                s.rollback_cooldown_epochs = 3;
+                s.promote_rule(
+                    "id".to_string(),
+                    CoercionRule::ExtractLeadingInt,
+                    "seg_1.llq".to_string(),
+                    1.0,
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        catalog
+            .commit(1, |s| {
+                assert!(s.record_live_observation("id", 20, 10, 10, 0.15));
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let snap3 = catalog
+            .commit(2, |s| {
+                assert!(!s.register_shadow_rule(
+                    "id".to_string(),
+                    CoercionRule::ExtractLeadingInt,
+                    "seg_2.llq".to_string(),
+                    1.0,
+                ));
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(snap3.rules["id"].state, RuleState::RolledBack);
+
+        catalog.commit(3, |_| Ok(())).await.unwrap();
+
+        let snap5 = catalog
+            .commit(4, |s| {
+                assert!(s.register_shadow_rule(
+                    "id".to_string(),
+                    CoercionRule::ExtractLeadingInt,
+                    "seg_3.llq".to_string(),
+                    1.0,
+                ));
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(snap5.rules["id"].state, RuleState::Shadow);
+    }
+
+    #[tokio::test]
+    async fn steward_rejection_moves_pending_rule_to_rolled_back() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let catalog = Catalog::open(store, KeySpec::Single("id".to_string()))
+            .await
+            .unwrap();
+
+        catalog
+            .commit(0, |s| {
+                s.require_hitl_approval("id".to_string());
+                s.register_shadow_rule(
+                    "id".to_string(),
+                    CoercionRule::ExtractLeadingInt,
+                    "seg_1.llq".to_string(),
+                    1.0,
+                );
+                s.record_shadow_observation("id", 15, 15, 10, 0.95);
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let snap2 = catalog
+            .commit(1, |s| {
+                assert!(s.reject_rule("id", "Unsafe prefix stripping".to_string()));
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(snap2.rules["id"].state, RuleState::RolledBack);
+        assert!(snap2.rules["id"]
+            .rollback_reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Unsafe prefix stripping"));
     }
 }

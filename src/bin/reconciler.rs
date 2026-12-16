@@ -539,14 +539,18 @@ async fn main() {
                                             }
                                         }
                                         for (col, samples, ok) in &shadow_observations {
-                                            if let Some(promoted) = s.record_shadow_observation(
+                                            if let Some(next_state) = s.record_shadow_observation(
                                                 col,
                                                 *samples,
                                                 *ok,
                                                 SHADOW_MIN_SAMPLES,
                                                 SHADOW_MIN_PASS_RATE,
                                             ) {
-                                                let evt = if promoted { "promoted" } else { "rolled_back" };
+                                                let evt = match next_state {
+                                                    RuleState::Active => "promoted",
+                                                    RuleState::PendingApproval => "pending_approval",
+                                                    _ => "rolled_back",
+                                                };
                                                 metrics()
                                                     .rule_lifecycle_total
                                                     .with_label_values(&[evt, col.as_str()])
