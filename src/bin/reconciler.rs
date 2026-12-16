@@ -200,6 +200,9 @@ async fn main() {
 
     let mut router =
         VectorRouter::new(&cluster_store, 0.92).expect("Failed to initialize VectorRouter");
+    if let Err(e) = router.sync_from_object_store(&store).await {
+        tracing::warn!(error = %e, "failed to sync clusters from ObjectStore on boot");
+    }
 
     let boot_snap = catalog.load_latest().await.expect("Failed to load manifest");
     tracing::info!(
@@ -388,6 +391,13 @@ async fn main() {
                                             .inc();
                                         let is_regex =
                                             matches!(rule, CoercionRule::RegexExtract { .. });
+                                        if let Err(e) = router.sync_to_object_store(&store).await {
+                                            tracing::warn!(
+                                                trace_id = %trace_id,
+                                                error = %e,
+                                                "failed to persist learned cluster to ObjectStore"
+                                            );
+                                        }
                                         tracing::info!(
                                             trace_id = %trace_id,
                                             epoch = latest.epoch,

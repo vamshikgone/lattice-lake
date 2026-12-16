@@ -1,11 +1,15 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::Result;
+use bytes::Bytes;
 use candle_core::{Device, IndexOp, Tensor};
 use candle_nn::VarBuilder;
 use candle_transformers::models::bert::{BertModel, Config, DTYPE};
 use hf_hub::{api::sync::Api, Repo, RepoType};
+use object_store::path::Path as ObjectPath;
+use object_store::{ObjectStore, PutPayload};
 use serde::{Deserialize, Serialize};
 use tokenizers::Tokenizer;
 
@@ -13,7 +17,9 @@ use crate::sandbox::{
     probe_batch, validate_rule_on_batch, CoercionRule, SandboxConfig, SandboxReport,
 };
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+pub const CLUSTER_STORE_OBJECT_KEY: &str = "control_plane/lattice_clusters.json";
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct KnownCluster {
     pub name: String,
     pub column: String,
@@ -37,6 +43,34 @@ pub enum RoutingDecision {
     Tier3Quarantined {
         reason: String,
     },
+}
+
+/// Loads persisted drift clusters from `ObjectStore` (`control_plane/lattice_clusters.json`).
+/// Returns an empty vector if the object does not exist yet.
+pub async fn load_clusters_from_store(store: &Arc<dyn ObjectStore>) -> Result<Vec<KnownCluster>> {
+    let path = ObjectPath::from(CLUSTER_STORE_OBJECT_KEY);
+    match store.get(&path).await {
+        Ok(res) => {
+            let bytes = res.bytes().await?;
+            let clusters: Vec<KnownCluster> = serde_json::from_slice(&bytes)?;
+            Ok(clusters)
+        }
+        Err(object_store::Error::NotFound { .. }) => Ok(Vec::new()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Persists drift clusters to `ObjectStore` (`control_plane/lattice_clusters.json`).
+pub async fn save_clusters_to_store(
+    store: &Arc<dyn ObjectStore>,
+    clusters: &[KnownCluster],
+) -> Result<()> {
+    let path = ObjectPath::from(CLUSTER_STORE_OBJECT_KEY);
+    let json = serde_json::to_vec_pretty(clusters)?;
+    store
+        .put(&path, PutPayload::from(Bytes::from(json)))
+        .await?;
+    Ok(())
 }
 
 pub struct VectorRouter {
@@ -89,6 +123,31 @@ impl VectorRouter {
 
     pub fn cluster_count(&self) -> usize {
         self.clusters.len()
+    }
+
+    /// Pulls clusters from `ObjectStore` and merges any missing entries into memory.
+    pub async fn sync_from_object_store(&mut self, store: &Arc<dyn ObjectStore>) -> Result<usize> {
+        let remote = load_clusters_from_store(store).await?;
+        let mut merged = 0usize;
+        for c in remote {
+            let exists = self
+                .clusters
+                .iter()
+                .any(|local| local.name == c.name && local.column == c.column);
+            if !exists {
+                self.clusters.push(c);
+                merged += 1;
+            }
+        }
+        if merged > 0 {
+            let _ = self.save_clusters();
+        }
+        Ok(self.clusters.len())
+    }
+
+    /// Pushes current in-memory clusters to `ObjectStore`.
+    pub async fn sync_to_object_store(&self, store: &Arc<dyn ObjectStore>) -> Result<()> {
+        save_clusters_to_store(store, &self.clusters).await
     }
 
     fn save_clusters(&self) -> Result<()> {
@@ -210,5 +269,30 @@ fn cosine_similarity(v1: &[f32], v2: &[f32]) -> f32 {
         0.0
     } else {
         dot / (mag1 * mag2)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use object_store::memory::InMemory;
+
+    #[tokio::test]
+    async fn persists_and_reloads_clusters_via_object_store() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+
+        // Missing file returns empty list
+        assert!(load_clusters_from_store(&store).await.unwrap().is_empty());
+
+        let clusters = vec![KnownCluster {
+            name: "AutoLearned_id_ExtractLeadingInt".to_string(),
+            column: "id".to_string(),
+            rule: CoercionRule::ExtractLeadingInt,
+            centroid: vec![0.25, -0.5, 0.75],
+        }];
+
+        save_clusters_to_store(&store, &clusters).await.unwrap();
+        let reloaded = load_clusters_from_store(&store).await.unwrap();
+        assert_eq!(reloaded, clusters);
     }
 }
