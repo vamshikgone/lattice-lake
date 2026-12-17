@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use lattice_lake::sandbox::CoercionRule;
 use lattice_lake::schema::{CompatibilityMode, FieldType, SchemaDefinition, SchemaField};
 use lattice_lake::storage::{
     columns_to_record_batch, parse_decimal_i128, PhysicalValue, ShreddedColumn,
@@ -208,5 +209,58 @@ proptest! {
             total_rows += b.num_rows();
         }
         prop_assert_eq!(total_rows, row_count);
+    }
+
+    #[test]
+    fn coercion_builtins_are_strictly_idempotent(
+        raw in prop_oneof![
+            "[0-9]{1,8}[A-Za-z_ -]{0,8}",
+            "(\\$|USD |EUR )[0-9]{1,8}( USD| EUR)?",
+            "[12][0-9]{3}-[01][0-9]-[0-3][0-9](T[0-2][0-9]:[0-5][0-9]:[0-5][0-9]Z)?",
+            ".{0,24}",
+        ]
+    ) {
+        for rule in CoercionRule::builtins() {
+            if let Some(once) = rule.apply(&raw) {
+                let twice = rule.apply(&once);
+                prop_assert_eq!(
+                    twice.as_deref(),
+                    Some(once.as_str()),
+                    "Rule {:?} was not idempotent on input {:?}",
+                    rule,
+                    raw
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn extract_leading_int_never_hijacks_iso_dates(
+        year in 1970u32..=2099u32,
+        month in 1u32..=12u32,
+        day in 1u32..=28u32,
+        suffix in prop_oneof![Just(""), Just("T12:34:56Z"), Just(" 00:00:00")],
+    ) {
+        let date = format!("{:04}-{:02}-{:02}", year, month, day);
+        let full = format!("{}{}", date, suffix);
+        prop_assert_eq!(CoercionRule::ExtractLeadingInt.apply(&full), None);
+        prop_assert_eq!(CoercionRule::ExtractIsoDate.apply(&full), Some(date));
+    }
+
+    #[test]
+    fn strip_currency_extracts_exact_non_negative_integer(
+        val in 0u64..1_000_000_000u64,
+        fmt_idx in 0usize..4usize,
+    ) {
+        let raw = match fmt_idx {
+            0 => format!("${}", val),
+            1 => format!("USD {}", val),
+            2 => format!("{} EUR", val),
+            _ => format!("  ${} USD  ", val),
+        };
+        prop_assert_eq!(
+            CoercionRule::StripCurrencyToInt.apply(&raw),
+            Some(val.to_string())
+        );
     }
 }

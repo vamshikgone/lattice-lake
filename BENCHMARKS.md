@@ -105,3 +105,16 @@
 | **Stateless Cluster Sync** | `src/router.rs`, `reconciler` | Drift clusters sync to/from `ObjectStore` (`control_plane/lattice_clusters.json`) on boot and after Tier-2 learning |
 | **Live Shadow Telemetry** | `src/bin/worker.rs`, `src/observability.rs` | Evaluates `shadow_rules()` non-destructively on live traffic; exports `lattice_shadow_eval_total{column,rule,outcome}` |
 | **Unit Test Suite** | `cargo test --lib` | **30 passed, 0 failed** in `1.04s` |
+
+---
+
+## 8. Workstream 7 — Property-Based, Chaos & Differential SQL Validation
+
+**Scope:** Randomized `proptest` invariants, automated mid-stream `SIGKILL` crash recovery against Redpanda + S3Mock, and differential SQL verification over hybrid Parquet + `.lls` snapshots.
+
+| Verification Suite | Location | Verified Result |
+| :--- | :--- | :--- |
+| **Property-Based Invariants (`proptest`)** | `tests/proptest_invariants.rs` | 9 randomized properties (64 cases each): schema reflexivity, nullable/non-nullable compatibility monotonicity, `Decimal128` precision widening, Arrow schema round-trip, `parse_decimal_i128` exact scaling, Snappy Parquet round-trip, `CoercionRule` strict idempotency, ISO-date non-hijack, and currency extraction |
+| **Mid-Stream `SIGKILL` Chaos Recovery** | `scripts/test_sigkill_recovery.sh` | Hard `kill -9` injected mid-stream (>1,000 rows); recovered `worker_2` + `compactor` deduplicated `30,348 → 30,000` unique rows (`min_id=1`, `max_id=30000`, 4.0x compression) with zero data loss |
+| **Differential SQL Verification** | `tests/differential_sql.rs` | DataFusion SQL (`COUNT`, `MIN`, `MAX`, `SUM(Decimal128)`, `GROUP BY`) matches independent pure-Rust reference across mixed Snappy Parquet (350 rows) + hot `.lls` (150 rows) partitions with `NULL`s and negative adjustments |
+| **Full Automated Test Suite** | `cargo test --lib --tests` | **40 passed, 0 failed** (30 unit + 9 proptest + 1 differential SQL) |
