@@ -63,3 +63,6 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 prometheus = "0.13"
 uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+proptest = "1.5"
