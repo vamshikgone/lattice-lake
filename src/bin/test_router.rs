@@ -1,5 +1,5 @@
 use anyhow::Result;
-use lattice_lake::router::{RoutingDecision, VectorRouter};
+use lattice_lake::router::VectorRouter;
 
 fn main() -> Result<()> {
     let store = "lattice_clusters.json";
