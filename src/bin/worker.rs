@@ -156,7 +156,7 @@ impl MicroBatchBuffer {
                                         .map(PhysicalValue::Int64)
                                         .unwrap_or(PhysicalValue::String(healed)),
                                     CoercionRule::ExtractIsoDate => PhysicalValue::String(healed),
-                                    CoercionRule::RegexExtract { target_type, .. } => {
+                                    CoercionRule::RegexExtract { target_type, .. } | CoercionRule::Pipeline { target_type, .. } => {
                                         match target_type {
                                             TargetType::Int64 => healed
                                                 .parse::<i64>()

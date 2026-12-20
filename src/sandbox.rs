@@ -1,3 +1,4 @@
+use chrono::NaiveDate;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -26,6 +27,80 @@ pub enum TargetType {
     Utf8,
 }
 
+/// Composable, deterministic, linear-time transformation primitives.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TransformStep {
+    Trim,
+    StripPrefix(String),
+    StripSuffix(String),
+    StripChars(String),
+    ReplaceAll { from: String, to: String },
+    RegexCapture(String),
+    NormalizeDateToIso { formats: Vec<String> },
+    NormalizeBoolean,
+    CastInt64,
+    CastFloat64,
+}
+
+impl TransformStep {
+    pub fn apply(&self, input: &str) -> Option<String> {
+        match self {
+            TransformStep::Trim => Some(input.trim().to_string()),
+            TransformStep::StripPrefix(prefix) => {
+                Some(input.strip_prefix(prefix.as_str()).unwrap_or(input).to_string())
+            }
+            TransformStep::StripSuffix(suffix) => {
+                Some(input.strip_suffix(suffix.as_str()).unwrap_or(input).to_string())
+            }
+            TransformStep::StripChars(chars) => {
+                let filtered: String = input.chars().filter(|c| !chars.contains(*c)).collect();
+                Some(filtered)
+            }
+            TransformStep::ReplaceAll { from, to } => Some(input.replace(from.as_str(), to.as_str())),
+            TransformStep::RegexCapture(pattern) => {
+                let re = get_or_compile_regex(pattern)?;
+                let caps = re.captures(input)?;
+                let matched = caps.get(1).or_else(|| caps.get(0))?.as_str();
+                if matched.is_empty() {
+                    None
+                } else {
+                    Some(matched.to_string())
+                }
+            }
+            TransformStep::NormalizeDateToIso { formats } => {
+                let trimmed = input.trim();
+                // Pass through already-canonical ISO dates to guarantee strict idempotency
+                if NaiveDate::parse_from_str(trimmed, "%Y-%m-%d").is_ok() && trimmed.len() == 10 {
+                    return Some(trimmed.to_string());
+                }
+                for fmt in formats {
+                    if let Ok(d) = NaiveDate::parse_from_str(trimmed, fmt) {
+                        return Some(d.format("%Y-%m-%d").to_string());
+                    }
+                }
+                None
+            }
+            TransformStep::NormalizeBoolean => match input.trim().to_ascii_lowercase().as_str() {
+                "true" | "t" | "yes" | "y" | "1" | "on" => Some("true".to_string()),
+                "false" | "f" | "no" | "n" | "0" | "off" => Some("false".to_string()),
+                _ => None,
+            },
+            TransformStep::CastInt64 => {
+                let trimmed = input.trim();
+                trimmed.parse::<i64>().ok().map(|v| v.to_string())
+            }
+            TransformStep::CastFloat64 => {
+                let trimmed = input.trim();
+                trimmed
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .map(|_| trimmed.to_string())
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CoercionRule {
     StripCurrencyToInt,
@@ -33,6 +108,11 @@ pub enum CoercionRule {
     ExtractIsoDate,
     RegexExtract {
         pattern: String,
+        target_type: TargetType,
+    },
+    Pipeline {
+        name: String,
+        steps: Vec<TransformStep>,
         target_type: TargetType,
     },
 }
@@ -51,6 +131,7 @@ impl CoercionRule {
             CoercionRule::StripCurrencyToInt | CoercionRule::ExtractLeadingInt => TargetType::Int64,
             CoercionRule::ExtractIsoDate => TargetType::Utf8,
             CoercionRule::RegexExtract { target_type, .. } => *target_type,
+            CoercionRule::Pipeline { target_type, .. } => *target_type,
         }
     }
 
@@ -62,6 +143,7 @@ impl CoercionRule {
             CoercionRule::RegexExtract { target_type, .. } => {
                 format!("RegexExtract_{:?}", target_type)
             }
+            CoercionRule::Pipeline { name, .. } => format!("Pipeline_{}", name),
         }
     }
 
@@ -135,6 +217,17 @@ impl CoercionRule {
                     TargetType::Utf8 => Some(matched.to_string()),
                 }
             }
+            CoercionRule::Pipeline { steps, .. } => {
+                let mut current = input.to_string();
+                for step in steps {
+                    current = step.apply(&current)?;
+                }
+                if current.is_empty() {
+                    None
+                } else {
+                    Some(current)
+                }
+            }
         }
     }
 }
@@ -164,6 +257,160 @@ pub fn synthesize_regex_candidates() -> Vec<CoercionRule> {
             target_type: TargetType::Utf8,
         },
     ]
+}
+
+fn common_non_digit_prefix(batch: &[&str]) -> Option<String> {
+    let trimmed: Vec<&str> = batch.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Stop before digits; allow '-' as a delimiter once at least one non-digit char is seen
+    let mut first_prefix = String::new();
+    for c in trimmed[0].chars() {
+        if c.is_ascii_digit() || (c == '-' && first_prefix.is_empty()) {
+            break;
+        }
+        first_prefix.push(c);
+    }
+    if first_prefix.is_empty() {
+        return None;
+    }
+    let mut prefix = first_prefix;
+    for s in &trimmed[1..] {
+        let mut common = String::new();
+        for (a, b) in prefix.chars().zip(s.chars()) {
+            if a == b && !a.is_ascii_digit() {
+                common.push(a);
+            } else {
+                break;
+            }
+        }
+        prefix = common;
+        if prefix.is_empty() {
+            return None;
+        }
+    }
+    Some(prefix)
+}
+
+fn common_non_digit_suffix(batch: &[&str]) -> Option<String> {
+    let trimmed: Vec<&str> = batch.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+    if trimmed.len() < 2 {
+        return None;
+    }
+    // Longest common suffix across the batch (naturally captures version tags like "_v2")
+    let mut rev_suffix: String = trimmed[0].chars().rev().collect();
+    for s in &trimmed[1..] {
+        let mut common = String::new();
+        for (a, b) in rev_suffix.chars().zip(s.chars().rev()) {
+            if a == b {
+                common.push(a);
+            } else {
+                break;
+            }
+        }
+        rev_suffix = common;
+        if rev_suffix.is_empty() {
+            return None;
+        }
+    }
+    let suffix: String = rev_suffix.chars().rev().collect();
+    // Require at least one non-digit character so we never strip trailing numeric digits
+    if suffix.is_empty() || suffix.chars().all(|c| c.is_ascii_digit()) {
+        None
+    } else {
+        Some(suffix)
+    }
+}
+
+/// Data-driven synthesizer that builds composable `TransformStep` pipelines tailored
+/// to the observed quarantine batch (ERP prefixes/suffixes, accounting negatives,
+/// US/EU/compact dates, and boolean drift).
+pub fn synthesize_pipeline_candidates(quarantine_batch: &[&str]) -> Vec<CoercionRule> {
+    let mut out = Vec::new();
+
+    // 1. Dynamic Prefix / Suffix Stripping Pipeline (e.g., "SAP_ORD-1001_v2" -> "1001")
+    let prefix = common_non_digit_prefix(quarantine_batch);
+    let suffix = common_non_digit_suffix(quarantine_batch);
+    if prefix.is_some() || suffix.is_some() {
+        let mut base_steps = vec![TransformStep::Trim];
+        if let Some(ref p) = prefix {
+            base_steps.push(TransformStep::StripPrefix(p.clone()));
+        }
+        if let Some(ref s) = suffix {
+            base_steps.push(TransformStep::StripSuffix(s.clone()));
+        }
+        base_steps.push(TransformStep::Trim);
+        base_steps.push(TransformStep::StripChars(",".to_string()));
+
+        let mut int_steps = base_steps.clone();
+        int_steps.push(TransformStep::CastInt64);
+        out.push(CoercionRule::Pipeline {
+            name: "AffixStripInt64".to_string(),
+            steps: int_steps,
+            target_type: TargetType::Int64,
+        });
+
+        let mut float_steps = base_steps;
+        float_steps.push(TransformStep::CastFloat64);
+        out.push(CoercionRule::Pipeline {
+            name: "AffixStripFloat64".to_string(),
+            steps: float_steps,
+            target_type: TargetType::Float64,
+        });
+    }
+
+    // 2. Accounting Negative Currency: "($1,250.50)" -> "-1250.50"
+    out.push(CoercionRule::Pipeline {
+        name: "AccountingCurrencyFloat64".to_string(),
+        steps: vec![
+            TransformStep::Trim,
+            TransformStep::ReplaceAll {
+                from: "(".to_string(),
+                to: "-".to_string(),
+            },
+            TransformStep::StripChars(")$€£, ".to_string()),
+            TransformStep::CastFloat64,
+        ],
+        target_type: TargetType::Float64,
+    });
+
+    // 3. US / Slash / Compact Date Normalization -> ISO YYYY-MM-DD
+    out.push(CoercionRule::Pipeline {
+        name: "UsSlashDateToIso".to_string(),
+        steps: vec![
+            TransformStep::Trim,
+            TransformStep::NormalizeDateToIso {
+                formats: vec![
+                    "%m/%d/%Y".to_string(),
+                    "%Y/%m/%d".to_string(),
+                    "%Y%m%d".to_string(),
+                ],
+            },
+        ],
+        target_type: TargetType::Utf8,
+    });
+
+    // 4. EU Day-First Date Normalization -> ISO YYYY-MM-DD
+    out.push(CoercionRule::Pipeline {
+        name: "EuDateToIso".to_string(),
+        steps: vec![
+            TransformStep::Trim,
+            TransformStep::NormalizeDateToIso {
+                formats: vec!["%d/%m/%Y".to_string(), "%d-%m-%Y".to_string()],
+            },
+        ],
+        target_type: TargetType::Utf8,
+    });
+
+    // 5. Boolean Drift Normalization -> "true" / "false"
+    out.push(CoercionRule::Pipeline {
+        name: "NormalizeBoolean".to_string(),
+        steps: vec![TransformStep::Trim, TransformStep::NormalizeBoolean],
+        target_type: TargetType::Utf8,
+    });
+
+    out
 }
 
 #[derive(Debug, Clone)]
@@ -311,7 +558,8 @@ pub fn validate_rule_on_batch(
     }
 }
 
-/// Evaluates built-in rules first, then synthesized regex rules, preferring simpler rules on ties.
+/// Evaluates built-in rules, then synthesized regex rules, then data-driven TransformStep
+/// pipelines—preferring simpler rules on ties.
 pub fn probe_batch(
     quarantine_batch: &[&str],
     clean_baseline: &[&str],
@@ -319,6 +567,7 @@ pub fn probe_batch(
 ) -> Option<SandboxReport> {
     let mut candidates = CoercionRule::builtins();
     candidates.extend(synthesize_regex_candidates());
+    candidates.extend(synthesize_pipeline_candidates(quarantine_batch));
 
     let mut best: Option<SandboxReport> = None;
     for rule in candidates {
@@ -422,5 +671,77 @@ mod tests {
             .rejection_reason
             .unwrap_or_default()
             .contains("Cardinality collapse"));
+    }
+
+    #[test]
+    fn synthesizes_affix_pipeline_for_erp_codes() {
+        let quarantine = ["SAP_ORD-1001_v2", "SAP_ORD-1002_v2", "SAP_ORD-1003_v2"];
+        let clean = ["42", "900"];
+
+        let report = probe_batch(&quarantine, &clean, &SandboxConfig::default())
+            .expect("Expected AffixStripInt64 pipeline to pass sandbox");
+
+        assert!(matches!(
+            report.rule,
+            CoercionRule::Pipeline {
+                target_type: TargetType::Int64,
+                ..
+            }
+        ));
+        assert_eq!(
+            report.rule.apply("SAP_ORD-1001_v2").as_deref(),
+            Some("1001")
+        );
+        assert_eq!(report.rule.apply("42").as_deref(), Some("42"));
+    }
+
+    #[test]
+    fn synthesizes_accounting_negative_currency_pipeline() {
+        let quarantine = ["($1,250.50)", "($42.75)", "$300.00"];
+        let clean = ["10.25", "-50.00"];
+
+        let report = probe_batch(&quarantine, &clean, &SandboxConfig::default())
+            .expect("Expected AccountingCurrencyFloat64 pipeline to pass sandbox");
+
+        assert_eq!(
+            report.rule.apply("($1,250.50)").as_deref(),
+            Some("-1250.50")
+        );
+        assert_eq!(report.rule.apply("-50.00").as_deref(), Some("-50.00"));
+    }
+
+    #[test]
+    fn synthesizes_us_slash_date_normalization_pipeline() {
+        let quarantine = ["12/17/2026", "01/05/2026", "07/22/2026"];
+        let clean = ["2026-03-01", "2026-11-30"];
+
+        let report = probe_batch(&quarantine, &clean, &SandboxConfig::default())
+            .expect("Expected UsSlashDateToIso pipeline to pass sandbox");
+
+        assert_eq!(
+            report.rule.apply("12/17/2026").as_deref(),
+            Some("2026-12-17")
+        );
+        assert_eq!(
+            report.rule.apply("2026-12-17").as_deref(),
+            Some("2026-12-17")
+        );
+    }
+
+    #[test]
+    fn synthesizes_boolean_drift_pipeline_and_serializes_cleanly() {
+        let quarantine = ["YES", "NO", "Y", "N", "true", "false"];
+        let clean = ["true", "false"];
+
+        let report = probe_batch(&quarantine, &clean, &SandboxConfig::default())
+            .expect("Expected NormalizeBoolean pipeline to pass sandbox");
+
+        assert_eq!(report.rule.apply("YES").as_deref(), Some("true"));
+        assert_eq!(report.rule.apply("N").as_deref(), Some("false"));
+
+        // Verify JSON serialization round-trip for catalog persistence
+        let json = serde_json::to_string(&report.rule).unwrap();
+        let decoded: CoercionRule = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, report.rule);
     }
 }

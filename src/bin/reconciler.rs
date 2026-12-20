@@ -107,7 +107,7 @@ fn coerce_to_physical(rule: &CoercionRule, raw: &str) -> Option<PhysicalValue> {
             healed.parse::<i64>().ok().map(PhysicalValue::Int64)
         }
         CoercionRule::ExtractIsoDate => Some(PhysicalValue::String(healed)),
-        CoercionRule::RegexExtract { target_type, .. } => match target_type {
+        CoercionRule::RegexExtract { target_type, .. } | CoercionRule::Pipeline { target_type, .. } => match target_type {
             lattice_lake::sandbox::TargetType::Int64 => {
                 healed.parse::<i64>().ok().map(PhysicalValue::Int64)
             }
