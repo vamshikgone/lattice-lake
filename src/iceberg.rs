@@ -169,21 +169,28 @@ fn build_iceberg_schema_json(schema_def: &SchemaDefinition, fallback: &std::coll
 }
 
 
-/// Derives the canonical Iceberg table location URI from environment variables.
+/// Derives the canonical Iceberg table location URI from environment variables,
+/// appending `/tables/<LATTICE_TABLE>` when multi-table isolation is enabled.
 pub fn table_location_from_env() -> String {
     let backend = std::env::var("LATTICE_STORAGE_BACKEND")
         .unwrap_or_else(|_| "local".to_string())
         .to_lowercase();
-    if backend == "s3" {
+    let base = if backend == "s3" {
         let bucket =
             std::env::var("LATTICE_S3_BUCKET").unwrap_or_else(|_| "lattice-lake".to_string());
         format!("s3://{}", bucket.trim_matches('/'))
     } else {
-        let dir = std::env::var("LATTICE_DATA_DIR")
+        let dir = std::env::var("LATTICE_STORAGE_DIR")
             .unwrap_or_else(|_| "lakehouse_storage".to_string());
         let abs = std::fs::canonicalize(&dir)
             .unwrap_or_else(|_| std::path::PathBuf::from(&dir));
         format!("file://{}", abs.to_string_lossy())
+    };
+
+    if let Some(table) = crate::object_storage::current_table_name() {
+        format!("{}/tables/{}", base.trim_end_matches('/'), table)
+    } else {
+        base
     }
 }
 

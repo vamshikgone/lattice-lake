@@ -1,10 +1,26 @@
 use object_store::aws::{AmazonS3Builder, S3ConditionalPut};
 use object_store::local::LocalFileSystem;
+use object_store::path::Path as ObjectPath;
+use object_store::prefix::PrefixStore;
 use object_store::ObjectStore;
 use std::env;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
+
+/// Returns the configured table name from `LATTICE_TABLE`, if set and non-empty.
+pub fn current_table_name() -> Option<String> {
+    env::var("LATTICE_TABLE")
+        .ok()
+        .map(|s| s.trim().trim_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Scopes an `ObjectStore` to `tables/<table_name>` for strict multi-table isolation.
+pub fn scope_store_to_table(base: Arc<dyn ObjectStore>, table_name: &str) -> Arc<dyn ObjectStore> {
+    let prefix = ObjectPath::from(format!("tables/{}", table_name.trim_matches('/')));
+    Arc::new(PrefixStore::new(base, prefix))
+}
 
 /// Builds a unified `ObjectStore` from environment variables.
 ///
@@ -15,13 +31,17 @@ use std::sync::Arc;
 ///   - `LATTICE_S3_REGION` (default: `us-east-1`)
 ///   - `LATTICE_S3_ACCESS_KEY` (default: `minioadmin`)
 ///   - `LATTICE_S3_SECRET_KEY` (default: `minioadmin`)
+///
+/// Optional multi-table isolation:
+///   - `LATTICE_TABLE` (e.g., `orders`, `shipments`, `invoices`) scopes all manifests,
+///     segments, clusters, DLQ, and Iceberg v2 metadata under `tables/<LATTICE_TABLE>/`.
 pub fn build_object_store_from_env() -> Result<(Arc<dyn ObjectStore>, String), object_store::Error>
 {
     let backend = env::var("LATTICE_STORAGE_BACKEND")
         .unwrap_or_else(|_| "local".to_string())
         .to_lowercase();
 
-    match backend.as_str() {
+    let (base_store, base_desc): (Arc<dyn ObjectStore>, String) = match backend.as_str() {
         "s3" => {
             let bucket =
                 env::var("LATTICE_S3_BUCKET").unwrap_or_else(|_| "lattice-lake".to_string());
@@ -50,7 +70,7 @@ pub fn build_object_store_from_env() -> Result<(Arc<dyn ObjectStore>, String), o
             };
 
             let store = builder.build()?;
-            Ok((Arc::new(store), desc))
+            (Arc::new(store), desc)
         }
         _ => {
             let root = env::var("LATTICE_STORAGE_DIR")
@@ -61,7 +81,54 @@ pub fn build_object_store_from_env() -> Result<(Arc<dyn ObjectStore>, String), o
                 source: Box::new(e),
             })?;
             let store = LocalFileSystem::new_with_prefix(&root)?;
-            Ok((Arc::new(store), format!("local://{}", root.display())))
+            (Arc::new(store), format!("local://{}", root.display()))
         }
+    };
+
+    if let Some(table) = current_table_name() {
+        let scoped = scope_store_to_table(base_store, &table);
+        Ok((scoped, format!("{} [table={}]", base_desc, table)))
+    } else {
+        Ok((base_store, base_desc))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::{Catalog, KeySpec};
+    use crate::schema::{FieldType, SchemaDefinition, SchemaField};
+    use object_store::memory::InMemory;
+
+    #[tokio::test]
+    async fn multi_table_prefix_store_isolates_catalogs_and_schemas() {
+        let base: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let orders_store = scope_store_to_table(Arc::clone(&base), "orders");
+        let invoices_store = scope_store_to_table(Arc::clone(&base), "invoices");
+
+        let orders_cat = Catalog::open(orders_store, KeySpec::Single("order_id".to_string()))
+            .await
+            .unwrap();
+        let invoices_cat = Catalog::open(invoices_store, KeySpec::Single("invoice_id".to_string()))
+            .await
+            .unwrap();
+
+        let o_snap = orders_cat
+            .commit(0, |s| {
+                s.evolve_schema(SchemaDefinition {
+                    version: 0,
+                    fields: vec![SchemaField::new("order_id", FieldType::Int64, false, 1)],
+                })
+            })
+            .await
+            .unwrap();
+
+        let i_snap = invoices_cat.load_latest().await.unwrap();
+
+        // Orders advanced to epoch 1; invoices remains untouched at epoch 0
+        assert_eq!(o_snap.epoch, 1);
+        assert_eq!(i_snap.epoch, 0);
+        assert!(o_snap.schema_def.fields.iter().any(|f| f.name == "order_id"));
+        assert!(i_snap.schema_def.fields.is_empty());
     }
 }
