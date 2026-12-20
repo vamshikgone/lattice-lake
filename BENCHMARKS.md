@@ -129,3 +129,16 @@
 | :--- | :--- | :--- |
 | **Iceberg v2 Metadata & Avro Manifests** | `cargo test --lib iceberg` | **2 passed, 0 failed** (type mapping + Avro manifest/list decode) |
 | **External SQL Interop (DuckDB)** | `duckdb` (`iceberg_scan`) | `SELECT COUNT(*), MIN(id), MAX(id) FROM iceberg_scan('s3://lattice-lake/metadata/v568.metadata.json')` → **`(30000, 1, 30000)`** directly over S3Mock with zero LatticeLake client code |
+
+---
+
+## 10. v0.2.0 Milestones — Composable Transform DSL & Multi-Table ERP Iceberg Isolation
+
+**Scope:** Replaced the narrow 3-rule ceiling with a composable, deterministic `TransformStep` pipeline DSL (`src/sandbox.rs`), added `LATTICE_TABLE` multi-table `PrefixStore` isolation (`src/object_storage.rs`), and verified 3-table ERP self-healing into isolated Apache Iceberg v2 tables (`tests/erp_multi_table_iceberg.rs`).
+
+| Capability | Module / Test | Verified Result |
+| :--- | :--- | :--- |
+| **Composable Transform Pipeline DSL** | `src/sandbox.rs` | Data-driven synthesis of multi-step `TransformStep` pipelines (`AffixStripInt64`, `AccountingCurrencyFloat64`, `UsSlashDateToIso`, `EuDateToIso`, `NormalizeBoolean`) gated by idempotency, non-collapse, and zero-regression invariants |
+| **Multi-Table `PrefixStore` Isolation** | `src/object_storage.rs` | `LATTICE_TABLE=<name>` scopes manifests, segments, clusters, DLQ, and Iceberg v2 metadata under `tables/<name>/` with independent epoch lifecycles |
+| **3-Table ERP Self-Healing Demo** | `tests/erp_multi_table_iceberg.rs` | `orders` (`SAP_ORD-1001_v2`), `shipments` (`12/17/2026`), and `invoices` (`($1,250.50)`) auto-healed, compacted to Snappy Parquet, and exported as 3 isolated Apache Iceberg v2 tables |
+| **Total Automated Test Suite (`v0.2.0`)** | `cargo test --lib --tests` | **48 passed, 0 failed** (37 unit + 9 proptest + 1 differential SQL + 1 multi-table ERP Iceberg) |
