@@ -118,7 +118,8 @@ mod tests {
                 s.evolve_schema(SchemaDefinition {
                     version: 0,
                     fields: vec![SchemaField::new("order_id", FieldType::Int64, false, 1)],
-                })
+                })?;
+                Ok(())
             })
             .await
             .unwrap();
