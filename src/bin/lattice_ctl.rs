@@ -10,7 +10,8 @@ fn print_usage() {
          \x20 require-approval <col>              Require steward sign-off before promoting rules on <col>\n\
          \x20 approve <col> [approver]            Approve a PendingApproval/Shadow rule on <col>\n\
          \x20 reject <col> <reason>               Reject a PendingApproval/Shadow rule on <col>\n\
-         \x20 rollback <col>                      Manually roll back an Active rule on <col>"
+         \x20 rollback <col>                      Manually roll back an Active rule on <col>\n\
+         \x20 export-iceberg                      Export latest compacted epoch as Apache Iceberg v2 metadata"
     );
 }
 
@@ -200,6 +201,21 @@ async fn main() {
             println!(
                 "[Epoch {}] Rolled back rule on '{}' -> RolledBack.",
                 snap.epoch, col
+            );
+        }
+        "export-iceberg" => {
+            let snap = catalog.load_latest().await.expect("Failed to load manifest");
+            let table_loc = lattice_lake::iceberg::table_location_from_env();
+            let ice = lattice_lake::iceberg::export_iceberg_v2_snapshot(&store, &snap, &table_loc)
+                .await
+                .expect("Failed to export Iceberg v2 snapshot");
+            println!(
+                "🧊 [Epoch {}] Exported Apache Iceberg v2 snapshot {} -> {}/{}",
+                snap.epoch, ice.snapshot_id, table_loc, ice.metadata_path
+            );
+            println!(
+                "   Manifest List: {} | Data Files: {} | Records: {} | Size: {} bytes",
+                ice.manifest_list_path, ice.data_files, ice.total_records, ice.total_bytes
             );
         }
         _ => {

@@ -7,3 +7,4 @@ pub mod gc;
 pub mod observability;
 pub mod dlq;
 pub mod schema;
+pub mod iceberg;

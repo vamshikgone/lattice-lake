@@ -118,3 +118,14 @@
 | **Mid-Stream `SIGKILL` Chaos Recovery** | `scripts/test_sigkill_recovery.sh` | Hard `kill -9` injected mid-stream (>1,000 rows); recovered `worker_2` + `compactor` deduplicated `30,348 → 30,000` unique rows (`min_id=1`, `max_id=30000`, 4.0x compression) with zero data loss |
 | **Differential SQL Verification** | `tests/differential_sql.rs` | DataFusion SQL (`COUNT`, `MIN`, `MAX`, `SUM(Decimal128)`, `GROUP BY`) matches independent pure-Rust reference across mixed Snappy Parquet (350 rows) + hot `.lls` (150 rows) partitions with `NULL`s and negative adjustments |
 | **Full Automated Test Suite** | `cargo test --lib --tests` | **40 passed, 0 failed** (30 unit + 9 proptest + 1 differential SQL) |
+
+---
+
+## 9. Apache Iceberg v2 Interop (External Engine Verification)
+
+**Scope:** Native Apache Iceberg v2 exporter (`src/iceberg.rs`) wired into `compactor` and `lattice_ctl export-iceberg`. Emits spec-compliant `metadata/v<epoch>.metadata.json`, Avro manifest lists, Avro manifest files, `schema.name-mapping.default`, and `metadata/version-hint.text` directly to `ObjectStore`.
+
+| Check | Engine / Module | Verified Result |
+| :--- | :--- | :--- |
+| **Iceberg v2 Metadata & Avro Manifests** | `cargo test --lib iceberg` | **2 passed, 0 failed** (type mapping + Avro manifest/list decode) |
+| **External SQL Interop (DuckDB)** | `duckdb` (`iceberg_scan`) | `SELECT COUNT(*), MIN(id), MAX(id) FROM iceberg_scan('s3://lattice-lake/metadata/v568.metadata.json')` → **`(30000, 1, 30000)`** directly over S3Mock with zero LatticeLake client code |

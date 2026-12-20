@@ -274,6 +274,27 @@ async fn main() {
         total_raw_rows, total_output_rows, removed
     );
     tracing::info!(trace_id = %trace_id, from_epoch = snapshot.epoch, to_epoch = new_snap.epoch, files = compacted_entries.len(), retired = consumed_ids.len(), ratio = ratio, duration_ms = elapsed_ms, "compaction committed");
+    let table_loc = lattice_lake::iceberg::table_location_from_env();
+    match lattice_lake::iceberg::export_iceberg_v2_snapshot(&store, &new_snap, &table_loc).await {
+        Ok(ice) => {
+            tracing::info!(
+                trace_id = %trace_id,
+                epoch = new_snap.epoch,
+                metadata_path = %ice.metadata_path,
+                data_files = ice.data_files,
+                total_records = ice.total_records,
+                "iceberg v2 snapshot exported"
+            );
+            println!(
+                "🧊 Iceberg v2 snapshot {} exported -> {}/{} ({} file(s), {} rows)",
+                ice.snapshot_id, table_loc, ice.metadata_path, ice.data_files, ice.total_records
+            );
+        }
+        Err(e) => {
+            tracing::warn!(trace_id = %trace_id, error = %e, "failed to export Iceberg v2 metadata");
+            eprintln!("⚠️  Iceberg v2 export failed: {}", e);
+        }
+    }
     println!(
         "✅ Epoch {} -> {} committed in {} ms. Wrote {} partitioned Parquet file(s) ({:.2} KB -> {:.2} KB, {:.1}x compression). Retired {} segment(s).",
         snapshot.epoch,
